@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { parseOptions } from "../src/args.js";
 import { buildSystem, buildSystemPrompt } from "../src/context.js";
 import { createRun, describeFeatures, featuresFor, LATEST_PHASE, RUNS_DIR, setRun } from "../src/phases.js";
 import { confirmAndSend, executeTool, READ_ONLY_TOOLS, SEND_EMAIL_FIELDS } from "../src/integrations/composio.js";
@@ -17,6 +18,12 @@ const EXPECTED_TOOLS: Record<number, string[]> = {
   1: ["get_time", "list_files", "read_file", "write_file"],
   2: ["get_time", "list_files", "read_file", "write_file", "bash", "web_search", "web_fetch"],
   3: [
+    "get_time", "list_files", "read_file", "write_file", "bash",
+    "memory_search", "remember", "update_user_profile",
+    "web_search", "web_fetch",
+  ],
+  // Dreaming adds no tools: it's a job the bot runs, not something the model calls.
+  4: [
     "get_time", "list_files", "read_file", "write_file", "bash",
     "memory_search", "remember", "update_user_profile",
     "web_search", "web_fetch",
@@ -100,6 +107,14 @@ async function main() {
     { type: "text", text: "MEMORY TEXT", cache_control: { type: "ephemeral" } },
   ]);
   assert.equal(createRun(3).paths.memory, path.join(RUNS_DIR, "phase-3", "memory"));
+  assert.doesNotMatch(p3prompt, /dream/i);
+
+  // Phase 4 adds dreaming, and nothing else: one extra paragraph in the prompt.
+  const p4 = featuresFor(4);
+  assert.deepEqual({ ...p4, dreaming: false }, p3);
+  const p4prompt = buildSystemPrompt(p4);
+  assert.match(p4prompt, /Each night you dream/);
+  assert.equal(p4prompt.replace(/\n\nEach night you dream[^\n]*/, ""), p3prompt);
 
   // The Composio allowlist only names read-only tools.
   const WRITE_WORDS = /SEND|CREATE|DRAFT_|DELETE|UPDATE|PATCH|MODIFY|INSERT|CLEAR|MOVE|TRASH|ADD_|REMOVE|WATCH|STOP|IMPORT|BATCH|REPLY|FORWARD|QUICK_ADD/;
@@ -175,6 +190,25 @@ async function main() {
   assert.equal(asked, false, "invalid emails are rejected before asking");
   assert.equal(sent.length, 1);
   for (const field of SEND_EMAIL_FIELDS) assert.notEqual(field, "attachment");
+
+  // Options reach the bot whether or not the `--` was typed after `npm run phaseN`.
+  const npm = (vars: Record<string, string>) => ({ npm_lifecycle_event: "phase4", ...vars });
+  const script = ["--phase", "4"]; // what the phase4 script passes itself
+  // npm run phase4 -- --dream-at 03:20 --state phase-3-copy --fresh
+  assert.deepEqual(parseOptions([...script, "--dream-at", "03:20", "--state", "phase-3-copy", "--fresh"], npm({})), {
+    phase: "4", "dream-at": "03:20", state: "phase-3-copy", fresh: true, help: false,
+  });
+  // npm run phase4 --state phase-3-copy --dream-at 03:20 --fresh   (no --: npm keeps the flags, passes the values on)
+  assert.deepEqual(
+    parseOptions([...script, "phase-3-copy", "03:20"], npm({ npm_config_dream_at: "true", npm_config_state: "true", npm_config_fresh: "true" })),
+    { phase: "4", "dream-at": "03:20", state: "phase-3-copy", fresh: true, help: false },
+  );
+  // npm run phase4 --dream-at=03:20
+  assert.equal(parseOptions(script, npm({ npm_config_dream_at: "03:20" }))["dream-at"], "03:20");
+  // npm's variables are ignored when npm didn't start the bot.
+  assert.equal(parseOptions(script, { npm_config_dream_at: "03:20" })["dream-at"], undefined);
+  assert.throws(() => parseOptions([...script, "03:20"], {}), /Unexpected argument "03:20"\. Options go after a --/);
+  assert.throws(() => parseOptions(script, npm({ npm_config_dream_at: "true" })), /--dream-at needs a value/);
 
   // --state names can't escape runs/.
   for (const bad of ["..", "../x", "a/b", "C:\\x"]) assert.throws(() => createRun(2, { state: bad }));

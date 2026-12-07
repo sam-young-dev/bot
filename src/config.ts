@@ -39,3 +39,12 @@ export const GOOGLE_ACCOUNT = process.env.BOT_GOOGLE_ACCOUNT;
 
 /** Phase 2 web tools: the most searches and fetches per model call. */
 export const WEB_MAX_USES = 5;
+
+/**
+ * Phase 4 dreaming: how hard the model thinks when it rewrites MEMORY.md.
+ * Higher than chat: it runs once a night, and a careless merge loses facts.
+ */
+export const DREAM_EFFORT: "low" | "medium" | "high" | "xhigh" | "max" = "medium";
+
+/** Phase 4 dreaming: when the nightly dream runs (local time, 24-hour). Override with --dream-at. */
+export const DREAM_AT = "03:00";

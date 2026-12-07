@@ -13,6 +13,7 @@ import path from "node:path";
 import { createRun, setRun } from "../src/phases.js";
 import { stopSandbox } from "../src/tools/bash.js";
 import { appendDaily, initMemory, loadMemory, localDate } from "../src/memory/store.js";
+import { dream, type Dreamer, type DreamInput, dreamPrompt, lineDiff, nextAt, parseClock } from "../src/memory/dream.js";
 import { apiTools, runTool } from "../src/tools/registry.js";
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bot-test-tools-"));
@@ -103,7 +104,98 @@ async function main() {
   }
 
   await memoryChecks();
+  await dreamChecks();
   console.log("All tool checks passed.");
+}
+
+/** Phase 4 dreaming, with a fake model: no API calls. */
+async function dreamChecks() {
+  const run = setRun(createRun(4, { stateDir: path.join(tmp, "dream-run") }));
+  initMemory(run);
+  const memFile = path.join(run.paths.memory, "MEMORY.md");
+  const header = "# Memory\n\nLong-term facts.\n\n";
+  fs.writeFileSync(memFile, `${header}- Ana lives in Chicago (saved 2026-12-01)\n- Ana lives in chicago (saved 2026-12-03)\n- Dentist on Dec 2 (saved 2026-11-20)\n`);
+
+  // Notes from 10 days ago (too old for the first dream), yesterday and today.
+  const at = (s: string) => new Date(s);
+  const reply = (text: string) => [{ role: "assistant" as const, content: [{ type: "text" as const, text }] }];
+  await appendDaily("ancient history", reply("ok"), at("2026-11-27T09:00:00"));
+  await appendDaily("I'm training for a 10k in March", reply("Nice."), at("2026-12-06T18:00:00"));
+  await appendDaily("my sister Ana moved to Denver", reply("Noted."), at("2026-12-07T08:00:00"));
+
+  const calls: DreamInput[] = [];
+  const tidy = (memory: string): Dreamer => async (input) => {
+    calls.push(input);
+    return { memory, changes: ["merged Ana", "dropped the dentist", "added the 10k"] };
+  };
+  const tidied = `${header}- Ana lives in Denver (saved 2026-12-07)\n- The user is training for a 10k in March (saved 2026-12-07)\n`;
+
+  // First dream: reads the last week's notes, rewrites MEMORY.md, keeps a backup.
+  const now = at("2026-12-07T12:00:00");
+  const before = fs.readFileSync(memFile, "utf8");
+  let r = await dream(tidy(tidied), { now });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].entries.map((e) => e.date), ["2026-12-06", "2026-12-07"]);
+  assert.equal(calls[0].today, "2026-12-07");
+  const prompt = dreamPrompt(calls[0]);
+  assert.match(prompt, /10k in March/);
+  assert.doesNotMatch(prompt, /ancient history/);
+  assert.ok(prompt.includes(before.trim()));
+  assert.deepEqual([r.ran, r.changed, r.entries], [true, true, 2]);
+  assert.equal(fs.readFileSync(memFile, "utf8"), tidied);
+  assert.equal(r.backup, path.join(run.paths.memory, "backups", "MEMORY.2026-12-07.md"));
+  assert.equal(fs.readFileSync(r.backup!, "utf8"), before);
+  const diff = lineDiff(r.before, r.after);
+  assert.deepEqual(diff.filter((d) => d.op === "-").map((d) => d.line), before.trimEnd().split("\n").slice(-3));
+  assert.equal(diff.filter((d) => d.op === "+").length, 2);
+  assert.equal(diff.filter((d) => d.op === " ").length, 4);
+
+  // Nothing new since: no model call.
+  r = await dream(tidy("unused"), { now: at("2026-12-07T13:00:00") });
+  assert.deepEqual([r.ran, r.changed, calls.length], [false, false, 1]);
+  // Unless forced (/dream), which also makes a second, numbered backup if it changes anything.
+  r = await dream(tidy(`${tidied}- forced (saved 2026-12-07)\n`), { now: at("2026-12-07T13:05:00"), force: true });
+  assert.deepEqual([r.ran, r.changed, calls.length, calls[1].entries.length], [true, true, 2, 0]);
+  assert.match(r.backup!, /MEMORY\.2026-12-07-2\.md$/);
+  // Only exchanges after the last dream count as new; a manual edit to MEMORY.md also counts.
+  await appendDaily("lunch with Sam on Friday", reply("Enjoy."), at("2026-12-07T14:00:00"));
+  r = await dream(async (input) => (calls.push(input), { memory: input.memory, changes: [] }), { now: at("2026-12-07T15:00:00") });
+  assert.deepEqual(calls[2].entries.map((e) => e.time), ["14:00:00"]);
+  assert.deepEqual([r.ran, r.changed, r.backup], [true, false, undefined]);
+  fs.appendFileSync(memFile, "- edited by hand\n");
+  r = await dream(async (input) => ({ memory: input.memory, changes: [] }), { now: at("2026-12-07T15:30:00") });
+  assert.equal(r.ran, true);
+
+  // A fact saved with `remember` while the model is working isn't lost.
+  const current = fs.readFileSync(memFile, "utf8");
+  r = await dream(
+    async () => {
+      await runTool("remember", { fact: "saved mid-dream" });
+      return { memory: current.replace("- edited by hand\n", ""), changes: ["dropped the hand edit"] };
+    },
+    { now: at("2026-12-07T16:00:00"), force: true },
+  );
+  assert.equal(r.keptConcurrent.length, 1);
+  const afterConcurrent = fs.readFileSync(memFile, "utf8");
+  assert.match(afterConcurrent, /- saved mid-dream \(saved/);
+  assert.doesNotMatch(afterConcurrent, /edited by hand/);
+
+  // Bad results are refused and leave MEMORY.md alone.
+  await assert.rejects(dream(async () => ({ memory: "  ", changes: [] }), { force: true }), /came back empty/);
+  await assert.rejects(dream(async () => ({ memory: "# Memory\n", changes: [] }), { force: true }), /dropped all \d+ facts/);
+  assert.equal(fs.readFileSync(memFile, "utf8"), afterConcurrent);
+
+  // The nightly clock.
+  assert.deepEqual(parseClock("3:05"), { hour: 3, minute: 5 });
+  assert.deepEqual(parseClock("3:20pm"), { hour: 15, minute: 20 });
+  assert.deepEqual(parseClock("12:05 AM"), { hour: 0, minute: 5 });
+  assert.deepEqual(parseClock("12:30pm"), { hour: 12, minute: 30 });
+  assert.throws(() => parseClock("13:00pm"));
+  assert.throws(() => parseClock("25:00"));
+  assert.throws(() => parseClock("3am"));
+  assert.equal(nextAt({ hour: 3, minute: 0 }, at("2026-12-07T02:59:00")).getTime(), at("2026-12-07T03:00:00").getTime());
+  assert.equal(nextAt({ hour: 3, minute: 0 }, at("2026-12-07T03:00:00")).getTime(), at("2026-12-08T03:00:00").getTime());
+  console.log("dream checks passed.");
 }
 
 /** Phase 3 memory tools, in their own temp state folder. */

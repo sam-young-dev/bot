@@ -9,7 +9,7 @@ import path from "node:path";
  */
 
 /** The newest phase that's been built. `npm start` runs this one. */
-export const LATEST_PHASE = 3;
+export const LATEST_PHASE = 4;
 
 /** Project root (where you run `npm start`). */
 export const ROOT = process.cwd();
@@ -53,6 +53,7 @@ PHASES[1] = {
 };
 PHASES[2] = { ...PHASES[1], bash: true, web: true, apis: true, sendEmail: true };
 PHASES[3] = { ...PHASES[2], memory: true };
+PHASES[4] = { ...PHASES[3], dreaming: true };
 
 export function featuresFor(phase: number): Features {
   const features = PHASES[phase];

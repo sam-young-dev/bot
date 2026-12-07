@@ -7,6 +7,7 @@ const dim = (s: string) => `\x1b[2m${s}\x1b[0m`;
 const cyan = (s: string) => `\x1b[36m${s}\x1b[0m`;
 const yellow = (s: string) => `\x1b[33m${s}\x1b[0m`;
 const red = (s: string) => `\x1b[31m${s}\x1b[0m`;
+const green = (s: string) => `\x1b[32m${s}\x1b[0m`;
 
 /**
  * Prints what the agent loop is doing so you can watch it work:
@@ -61,6 +62,26 @@ export class Printer {
     this.endLine();
     console.log(red(msg));
   }
+
+  /** Prints a line diff: removed lines red, added green, and runs of unchanged lines folded to one line of context each side. */
+  diff(lines: { op: " " | "-" | "+"; line: string }[]) {
+    this.endLine();
+    const changed = (i: number) => lines[i] !== undefined && lines[i].op !== " ";
+    const near = (i: number) => changed(i - 1) || changed(i + 1);
+    let folded = 0;
+    const flush = () => {
+      if (folded > 0) console.log(dim(`  … ${folded} unchanged line(s)`));
+      folded = 0;
+    };
+    lines.forEach((l, i) => {
+      if (l.op === " " && !near(i)) return void folded++;
+      flush();
+      if (l.op === "-") console.log(red(`- ${l.line}`));
+      else if (l.op === "+") console.log(green(`+ ${l.line}`));
+      else console.log(dim(`  ${l.line}`));
+    });
+    flush();
+  }
 }
 
 function preview(s: string, max: number): string {
@@ -68,8 +89,11 @@ function preview(s: string, max: number): string {
   return flat.length > max ? flat.slice(0, max) + "…" : flat;
 }
 
-/** Appends one model call's token usage to runs/<state>/logs/usage.jsonl. */
-export function logUsage(message: Anthropic.Beta.BetaMessage) {
+/**
+ * Appends one model call's token usage to runs/<state>/logs/usage.jsonl.
+ * `kind` marks calls that aren't chat (Phase 4: "dream"); chat lines have none.
+ */
+export function logUsage(message: Anthropic.Beta.BetaMessage, kind?: string) {
   const run = getRun();
   const usageLog = run.paths.usageLog;
   fs.mkdirSync(path.dirname(usageLog), { recursive: true });
@@ -77,6 +101,7 @@ export function logUsage(message: Anthropic.Beta.BetaMessage) {
     ts: new Date().toISOString(),
     phase: run.phase,
     state: run.stateName,
+    ...(kind ? { kind } : {}),
     model: message.model,
     stop_reason: message.stop_reason,
     usage: message.usage,

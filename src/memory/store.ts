@@ -36,7 +36,7 @@ export function initMemory(run: Run = getRun(), templatesDir = TEMPLATES_DIR) {
   }
 }
 
-function corePath(name: CoreFile): string {
+export function corePath(name: CoreFile): string {
   return path.join(getRun().paths.memory, name);
 }
 
@@ -77,7 +77,7 @@ function localTime(d: Date): string {
  * model can call tools in parallel) can't lose each other's changes.
  */
 const locks = new Map<string, Promise<unknown>>();
-function withLock<T>(file: string, fn: () => Promise<T>): Promise<T> {
+export function withLock<T>(file: string, fn: () => Promise<T>): Promise<T> {
   const prev = locks.get(file) ?? Promise.resolve();
   const next = prev.then(fn, fn);
   locks.set(file, next.catch(() => {}));
@@ -132,7 +132,7 @@ export async function updateUserProfile(fact: string, replaces?: string): Promis
   });
 }
 
-async function readOrEmpty(file: string): Promise<string> {
+export async function readOrEmpty(file: string): Promise<string> {
   try {
     return await fsp.readFile(file, "utf8");
   } catch (err) {
@@ -171,6 +171,30 @@ export async function appendDaily(userText: string, turn: Anthropic.Beta.BetaMes
   });
 }
 
+/** One exchange from the daily notes. */
+export interface DailyEntry {
+  /** YYYY-MM-DD */
+  date: string;
+  /** HH:MM:SS, local time */
+  time: string;
+  /** The exchange without its heading: "you: ...", "bot: ...", "(tools: ...)" */
+  text: string;
+}
+
+/** Every exchange in the daily notes, oldest first, and how many days have notes. */
+export async function readDailyEntries(dir = getRun().paths.daily): Promise<{ entries: DailyEntry[]; days: number }> {
+  const files = (await fsp.readdir(dir).catch(() => [] as string[])).filter((f) => /^\d{4}-\d{2}-\d{2}\.md$/.test(f)).sort();
+  const entries: DailyEntry[] = [];
+  for (const f of files) {
+    const date = f.slice(0, 10);
+    const content = await fsp.readFile(path.join(dir, f), "utf8");
+    // split() with a capture group gives [before, time1, body1, time2, body2, ...]
+    const parts = content.split(new RegExp(ENTRY_HEADING.source, "m"));
+    for (let i = 1; i < parts.length; i += 2) entries.push({ date, time: parts[i], text: parts[i + 1].trim() });
+  }
+  return { entries, days: files.length };
+}
+
 const MAX_ENTRY_CHARS = 1500;
 
 /**
@@ -182,23 +206,15 @@ export async function searchDaily(query: string, limit = 5): Promise<string> {
   const terms = [...new Set(query.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((t) => t.length >= 2))];
   if (terms.length === 0) throw new Error("Give at least one word to search for.");
 
-  const dir = getRun().paths.daily;
-  const files = (await fsp.readdir(dir).catch(() => [] as string[])).filter((f) => /^\d{4}-\d{2}-\d{2}\.md$/.test(f)).sort();
-  const hits: { date: string; time: string; text: string; score: number }[] = [];
-  for (const f of files) {
-    const date = f.slice(0, 10);
-    const content = await fsp.readFile(path.join(dir, f), "utf8");
-    // split() with a capture group gives [before, time1, body1, time2, body2, ...]
-    const parts = content.split(new RegExp(ENTRY_HEADING.source, "m"));
-    for (let i = 1; i < parts.length; i += 2) {
-      const body = parts[i + 1].trim();
-      const lower = body.toLowerCase();
-      const score = terms.filter((t) => lower.includes(t)).length;
-      if (score > 0) hits.push({ date, time: parts[i], text: body, score });
-    }
+  const { entries, days } = await readDailyEntries();
+  const hits: (DailyEntry & { score: number })[] = [];
+  for (const e of entries) {
+    const lower = e.text.toLowerCase();
+    const score = terms.filter((t) => lower.includes(t)).length;
+    if (score > 0) hits.push({ ...e, score });
   }
   if (hits.length === 0) {
-    return files.length === 0 ? "No daily notes yet." : `Nothing in the daily notes (${files.length} day(s)) matches: ${terms.join(", ")}`;
+    return days === 0 ? "No daily notes yet." : `Nothing in the daily notes (${days} day(s)) matches: ${terms.join(", ")}`;
   }
   hits.sort((a, b) => b.score - a.score || `${b.date}${b.time}`.localeCompare(`${a.date}${a.time}`));
   const shown = hits.slice(0, limit).map((h) => {
