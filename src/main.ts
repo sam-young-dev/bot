@@ -1,14 +1,13 @@
 // Must be the first import: it loads .env before config.ts reads process.env.
 import "./env.js";
-import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline/promises";
 import Anthropic from "@anthropic-ai/sdk";
-import { parseOptions } from "./args.js";
 import { DREAM_AT, EFFORT, MODEL } from "./config.js";
 import { Printer } from "./log.js";
 import { type History, runTurn } from "./loop.js";
-import { createRun, describeFeatures, LATEST_PHASE, ROOT, type Run, setRun } from "./phases.js";
+import { describeFeatures, LATEST_PHASE, ROOT, type Run } from "./phases.js";
+import { describeError, startRun } from "./startup.js";
 import { stopSandbox } from "./tools/bash.js";
 import { loadGoogleTools, TOOLKIT_LABELS } from "./integrations/composio.js";
 import { setExternalTools, toolNames } from "./tools/registry.js";
@@ -30,44 +29,15 @@ const HELP = `Commands:
   /help      show this list
   /exit      quit (or press Ctrl+C)`;
 
-/** Phase 4: when the nightly dream runs ("HH:MM"), or undefined for --dream-at off. */
-let dreamClock: string | undefined = DREAM_AT;
-
-/** Reads --phase / --state / --fresh / --dream-at and sets up this phase's state folder. */
-function startRun(): Run {
-  const values = parseOptions(process.argv.slice(2));
-  if (values.help) {
-    console.log(USAGE);
-    process.exit(0);
-  }
-
-  const raw = values.phase ?? process.env.BOT_PHASE ?? String(LATEST_PHASE);
-  const phase = Number(raw);
-  if (!Number.isInteger(phase) || phase < 1 || phase > LATEST_PHASE) {
-    throw new Error(`--phase must be a whole number from 1 to ${LATEST_PHASE} (got "${raw}").`);
-  }
-  const run = createRun(phase, { state: values.state });
-  const dreamAt = values["dream-at"] ?? DREAM_AT;
-  if (dreamAt !== "off") parseClock(dreamAt); // fail early on a bad time
-  dreamClock = dreamAt === "off" ? undefined : dreamAt;
-
-  if (values.fresh) {
-    // Only ever wipe the phase's own folder, never one borrowed with --state.
-    if (values.state) throw new Error("--fresh can't be combined with --state (it would wipe the borrowed folder).");
-    fs.rmSync(run.paths.state, { recursive: true, force: true });
-    console.log(`Wiped ${path.relative(ROOT, run.paths.state)}.`);
-  }
-  return setRun(run);
-}
-
 function featureSummary(run: Run): string {
   return `Layers: ${describeFeatures(run.features)}\nTools: ${toolNames(run.features).join(", ")}`;
 }
 
 async function main() {
   let run: Run;
+  let dreamClock: string | undefined;
   try {
-    run = startRun();
+    ({ run, dreamClock } = startRun(USAGE));
   } catch (err) {
     console.error(err instanceof Error ? err.message : String(err));
     console.error(USAGE);
@@ -260,28 +230,6 @@ function dreamSummary(run: Run, next: Date | undefined): string {
     last ? `last dream ${fmt(new Date(last.lastDream))}` : "never dreamed",
     next ? `next ${fmt(next)}` : "nightly dream off (/dream still works)",
   ].join(" · ");
-}
-
-function describeError(err: unknown): string {
-  if (err instanceof Anthropic.AuthenticationError) {
-    return "Authentication failed. Run `ant auth login`, or put ANTHROPIC_API_KEY in .env.";
-  }
-  if (err instanceof Anthropic.PermissionDeniedError) {
-    return `Permission denied: ${err.message}`;
-  }
-  if (err instanceof Anthropic.RateLimitError) {
-    return "Rate limited. Wait a moment and try again.";
-  }
-  if (err instanceof Anthropic.BadRequestError) {
-    return `Bad request: ${err.message}`;
-  }
-  if (err instanceof Anthropic.APIError) {
-    return `API error ${err.status ?? ""}: ${err.message}`;
-  }
-  if (err instanceof Error && /authentication method/i.test(err.message)) {
-    return "No Anthropic credentials found. Run `ant auth login`, or copy .env.example to .env and add your key.";
-  }
-  return err instanceof Error ? err.message : String(err);
 }
 
 main();

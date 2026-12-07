@@ -1,0 +1,299 @@
+:root {
+  color-scheme: light dark;
+  --bg: oklch(0.99 0 0);
+  --fg: oklch(0.22 0 0);
+  --muted: oklch(0.52 0 0);
+  --line: oklch(0.91 0 0);
+  --accent: oklch(0.45 0.12 250);
+  --accent-fg: oklch(0.99 0 0);
+  --warn-bg: oklch(0.97 0.03 85);
+  --warn-line: oklch(0.85 0.08 85);
+  --scrollbar-thumb: rgba(0, 0, 0, 0.2);
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: oklch(0.145 0 0);
+    --fg: oklch(0.93 0 0);
+    --muted: oklch(0.65 0 0);
+    --line: oklch(0.3 0 0);
+    --accent: oklch(0.72 0.11 250);
+    --accent-fg: oklch(0.145 0 0);
+    --warn-bg: oklch(0.26 0.03 85);
+    --warn-line: oklch(0.45 0.07 85);
+    --scrollbar-thumb: rgba(255, 255, 255, 0.2);
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--fg);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.shell {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  max-width: 52rem;
+  margin: 0 auto;
+}
+
+.header {
+  border-bottom: 1px solid var(--line);
+  padding: 0.75rem 1rem;
+}
+
+.header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.title {
+  display: flex;
+  align-items: baseline;
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+.meta {
+  min-width: 0;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.actions {
+  display: flex;
+  gap: 0.5rem;
+  flex-shrink: 0;
+}
+
+/*
+ * Our own buttons only. CopilotKit keeps all of its styles in @layer, and an
+ * unlayered bare `button` rule beats every layered rule, so it would restyle
+ * the chat's send, copy and tool-card buttons too.
+ */
+.btn {
+  position: relative;
+  font: inherit;
+  font-size: 0.875rem;
+  padding: 0.375rem 0.75rem;
+  border-radius: 0.375rem;
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: var(--accent-fg);
+  cursor: pointer;
+  transition-property: filter, border-color;
+  transition-duration: 150ms;
+  transition-timing-function: ease-out;
+}
+
+/* The buttons draw about 32px tall; reach a 40px target (44px on touch) without growing them. */
+.btn::before {
+  content: "";
+  position: absolute;
+  inset: -4px 0;
+}
+
+@media (pointer: coarse) {
+  .btn::before {
+    inset: -6px 0;
+  }
+}
+
+.btn.ghost {
+  background: transparent;
+  color: var(--fg);
+  border-color: var(--line);
+}
+
+.btn:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 2px;
+}
+
+/* Unavailable: `disabled` (nothing to show yet) or `aria-disabled` (busy, but keeps keyboard focus). */
+.btn:disabled,
+.btn[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: default;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .btn {
+    transition-property: filter, border-color, transform;
+  }
+  .btn:active:not(:disabled, [aria-disabled="true"]) {
+    transform: scale(0.97);
+  }
+}
+
+@media (hover: hover) {
+  .btn:hover:not(:disabled, [aria-disabled="true"]) {
+    filter: brightness(1.08);
+  }
+  .btn.ghost:hover:not(:disabled, [aria-disabled="true"]) {
+    border-color: var(--muted);
+    filter: none;
+  }
+}
+
+.features {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.25rem 1rem;
+  margin: 0.75rem 0 0;
+  font-size: 0.8125rem;
+}
+
+.features dt {
+  color: var(--muted);
+}
+
+.features dd {
+  margin: 0;
+}
+
+.notes {
+  margin: 0.5rem 0 0;
+  padding: 0;
+  list-style: none;
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+
+.approvals {
+  padding: 0.75rem 1rem 0;
+  display: grid;
+  gap: 0.75rem;
+}
+
+/* Stays mounted as a live region; takes no space while empty. */
+.approvals:empty {
+  padding: 0;
+}
+
+.approval {
+  border: 1px solid var(--warn-line);
+  background: var(--warn-bg);
+  border-radius: 0.5rem;
+  padding: 0.75rem 1rem;
+}
+
+.approval-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 0.5rem;
+}
+
+.approval-title {
+  margin: 0;
+  font-weight: 600;
+  text-wrap: balance;
+}
+
+.approval-expires {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.approval pre {
+  margin: 0;
+  white-space: pre-wrap;
+  font-size: 0.8125rem;
+  max-height: 16rem;
+  overflow: auto;
+  border-radius: 0.25rem;
+}
+
+.approval pre:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 2px;
+}
+
+@supports (scrollbar-color: auto) {
+  .approval pre {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
+}
+
+@supports not (scrollbar-color: auto) {
+  .approval pre::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  .approval pre::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 4px;
+  }
+}
+
+.approval-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
+/* Fills the row's free space, so a message appearing never moves the buttons. */
+.approval-status {
+  flex: 1;
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+
+.approval-note {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.125rem 1rem;
+}
+
+.approval-note .btn {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+}
+
+.approval-outcome {
+  margin: 0;
+  font-weight: 600;
+}
+
+.approval-context {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chat {
+  flex: 1;
+  min-height: 0;
+}

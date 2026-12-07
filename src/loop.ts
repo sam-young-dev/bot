@@ -1,6 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { EFFORT, MAX_STEPS, MODEL } from "./config.js";
-import { logUsage, Printer } from "./log.js";
+import { logUsage, type TurnObserver } from "./log.js";
 import { buildSystem } from "./context.js";
 import { memorySnapshot } from "./memory/store.js";
 import { getRun } from "./phases.js";
@@ -30,7 +30,7 @@ export interface TurnStats {
  * (including thinking blocks) come back unchanged, so never edit or
  * reorder past messages.
  */
-export async function runTurn(client: Anthropic, history: History, printer: Printer): Promise<TurnStats> {
+export async function runTurn(client: Anthropic, history: History, printer: TurnObserver): Promise<TurnStats> {
   const { features } = getRun();
   // Phase 3: the memory files as loaded when the conversation started (stable, so the cache holds).
   const system = buildSystem(features, connectedApps(), features.memory ? memorySnapshot() : undefined);
@@ -88,16 +88,16 @@ export async function runTurn(client: Anthropic, history: History, printer: Prin
       }
       // Server tools (web_search, web_fetch) already ran on Anthropic's side
       // during this call. Show them so you can watch them in the log too.
-      if (block.type === "server_tool_use") printer.toolCall(`${block.name} (server)`, block.input);
+      if (block.type === "server_tool_use") printer.toolCall(`${block.name} (server)`, block.input, block.id);
       if (block.type === "web_search_tool_result") {
         const c = block.content;
-        if (Array.isArray(c)) printer.toolResult("web_search", c.map((r) => r.url).join(" "), false);
-        else printer.toolResult("web_search", c.error_code, true);
+        if (Array.isArray(c)) printer.toolResult("web_search", c.map((r) => r.url).join(" "), false, block.tool_use_id);
+        else printer.toolResult("web_search", c.error_code, true, block.tool_use_id);
       }
       if (block.type === "web_fetch_tool_result") {
         const c = block.content;
-        if (c.type === "web_fetch_result") printer.toolResult("web_fetch", c.url, false);
-        else printer.toolResult("web_fetch", c.error_code, true);
+        if (c.type === "web_fetch_result") printer.toolResult("web_fetch", c.url, false, block.tool_use_id);
+        else printer.toolResult("web_fetch", c.error_code, true, block.tool_use_id);
       }
     }
 
@@ -132,10 +132,10 @@ export async function runTurn(client: Anthropic, history: History, printer: Prin
     }
 
     // Run every requested tool (in parallel), then send all results back in ONE user message.
-    for (const call of toolCalls) printer.toolCall(call.name, call.input);
+    for (const call of toolCalls) printer.toolCall(call.name, call.input, call.id);
     const outcomes = await Promise.all(toolCalls.map((call) => runTool(call.name, call.input)));
     const results: Anthropic.Beta.BetaToolResultBlockParam[] = toolCalls.map((call, i) => {
-      printer.toolResult(call.name, outcomes[i].content, outcomes[i].isError);
+      printer.toolResult(call.name, outcomes[i].content, outcomes[i].isError, call.id);
       return {
         type: "tool_result",
         tool_use_id: call.id,

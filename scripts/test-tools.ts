@@ -15,6 +15,7 @@ import { stopSandbox } from "../src/tools/bash.js";
 import { appendDaily, initMemory, loadMemory, localDate } from "../src/memory/store.js";
 import { dream, type Dreamer, type DreamInput, dreamPrompt, lineDiff, nextAt, parseClock } from "../src/memory/dream.js";
 import { apiTools, runTool } from "../src/tools/registry.js";
+import { decideApproval, listApprovals, requestApproval } from "../src/web/approvals.js";
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bot-test-tools-"));
 
@@ -105,7 +106,24 @@ async function main() {
 
   await memoryChecks();
   await dreamChecks();
+  await approvalChecks();
   console.log("All tool checks passed.");
+}
+
+/** Web UI: the email approval queue that stands in for the terminal's y/N. */
+async function approvalChecks() {
+  const yes = requestApproval("To: me\nSubject: yes");
+  const no = requestApproval("To: me\nSubject: no");
+  const pending = listApprovals();
+  assert.equal(pending.length, 2);
+  const [a, b] = pending;
+  assert.ok(decideApproval(a.id, true));
+  assert.ok(decideApproval(b.id, false));
+  assert.equal(await yes, true);
+  assert.equal(await no, false);
+  assert.equal(decideApproval(a.id, true), false, "an answered approval can't be answered again");
+  assert.equal(listApprovals().length, 0);
+  console.log("approval checks passed.");
 }
 
 /** Phase 4 dreaming, with a fake model: no API calls. */

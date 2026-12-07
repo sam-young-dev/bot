@@ -10,10 +10,27 @@ const red = (s: string) => `\x1b[31m${s}\x1b[0m`;
 const green = (s: string) => `\x1b[32m${s}\x1b[0m`;
 
 /**
+ * Where the agent loop reports what it's doing. The terminal uses Printer; the
+ * web UI (src/web/agent.ts) turns the same calls into AG-UI events.
+ * `id` is the tool call's id, so a result can be matched to its call.
+ */
+export interface TurnObserver {
+  step(n: number): void;
+  thinking(delta: string): void;
+  text(delta: string): void;
+  /** Ends any partial line (terminal) or open message (web). */
+  endLine(): void;
+  toolCall(name: string, input: unknown, id?: string): void;
+  toolResult(name: string, content: string, isError: boolean, id?: string): void;
+  info(msg: string): void;
+  error(msg: string): void;
+}
+
+/**
  * Prints what the agent loop is doing so you can watch it work:
  * thinking (dim), reply text (normal), tool calls and results (cyan/yellow).
  */
-export class Printer {
+export class Printer implements TurnObserver {
   private mode: "none" | "thinking" | "text" = "none";
 
   private switchTo(mode: "thinking" | "text") {

@@ -33,6 +33,32 @@ Each phase keeps its own state (the `workspace/` folder its file tools and bash 
 
 In the chat: `/features` lists the layers and tools that are on, `/memory` shows memory stats (Phase 3+), `/dream` tidies `MEMORY.md` now (Phase 4+), and `/reset`, `/history`, `/help` and `/exit` work as before.
 
+## Web UI
+
+`npm run web`, then open http://localhost:4111. It's a [CopilotKit](https://www.copilotkit.ai/) chat page in front of the same bot: the same agent loop, tools, memory and `runs/phase-N/` state folder as the terminal. It takes the same options (`npm run web -- --phase 2`, `--state`, `--fresh`, `--dream-at`) and runs the newest phase by default.
+
+- **Thinking, tool calls and results** show in the chat (tool calls as collapsible cards), and every step also prints in the terminal you started it from, with the token counts.
+- **New chat** is the web's `/reset`: a new conversation that picks up what memory saved since the last one. **Features** shows the layers, tools and memory stats.
+- **Sending email** (Phase 2+) waits for you: the email appears at the top of the page with Send and Don't send. No answer in 10 minutes counts as no.
+- **The nightly dream** runs here too (Phase 4), between messages.
+- The kite button at the top right is CopilotKit's inspector: it shows the AG-UI events each turn sends.
+
+How it fits together (`src/web/`):
+
+| File | What it does |
+|---|---|
+| `server.ts` | One process on one port: the CopilotKit runtime at `/api/copilotkit`, `/bot/info` and `/bot/approvals`, and Vite serving the React page in `web/` (with hot reload) |
+| `agent.ts` | `BotAgent`, an [AG-UI](https://docs.ag-ui.com) agent that runs `runTurn` from `src/loop.ts` and turns its thinking, text and tool calls into AG-UI events. It keeps each chat's history on the server, because the API needs earlier turns back exactly, thinking blocks included |
+| `approvals.ts` | The queue of emails waiting for your OK |
+
+Some details:
+- **Only this computer can open it.** The server listens on 127.0.0.1, since the bot can run commands and send email.
+- **One turn at a time**, across all browser tabs, the same as the terminal.
+- **Chats live in the server's memory.** After a restart, an open chat keeps its text but not the thinking and tool calls of earlier turns. Click New chat for a clean start.
+- **Don't run the web UI and the terminal on the same phase at once.** They'd share the state folder, and both would run the nightly dream.
+- **CopilotKit telemetry is off.** CopilotKit's runtime reports usage to CopilotKit unless `COPILOTKIT_TELEMETRY_DISABLED` is set, so `npm run web` sets it. Put `COPILOTKIT_TELEMETRY_DISABLED=false` in `.env` to allow it.
+- `BOT_WEB_PORT` in `.env` changes the port.
+
 ## Things to try
 
 Phase 1:
