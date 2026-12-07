@@ -293,6 +293,46 @@ body {
   text-overflow: ellipsis;
 }
 
+/* Phase 5: messages the bot sent on its own. Accent, not warning: nothing to decide, just read. */
+.sent {
+  padding: 0.75rem 1rem 0;
+  display: grid;
+  gap: 0.5rem;
+}
+
+.sent:empty {
+  padding: 0;
+}
+
+.sent-message {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 0.25rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  padding: 0.75rem 1rem;
+}
+
+.sent-message .btn {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+}
+
+.sent-text {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* The accent lives in the label, so the card reads as "from the bot" without a colored side stripe. */
+.sent-source {
+  margin: 0;
+  color: var(--accent);
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+}
+
 .chat {
   flex: 1;
   min-height: 0;

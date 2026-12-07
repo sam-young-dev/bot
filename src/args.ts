@@ -5,6 +5,7 @@ export interface Options {
   state?: string;
   fresh: boolean;
   "dream-at"?: string;
+  heartbeat?: string;
   help: boolean;
 }
 
@@ -15,6 +16,7 @@ export interface Options {
  */
 const STRING_OPTIONS = [
   ["dream-at", /^(\d{1,2}:\d{2}\s*([ap]m)?|off)$/i],
+  ["heartbeat", /^(\d+\s*[smh]|off)$/i],
   ["phase", /^\d+$/],
   ["state", /./],
 ] as const;
@@ -40,6 +42,7 @@ export function parseOptions(args: string[], env: NodeJS.ProcessEnv = process.en
       state: { type: "string" },
       fresh: { type: "boolean", default: false },
       "dream-at": { type: "string" },
+      heartbeat: { type: "string" },
       help: { type: "boolean", short: "h", default: false },
     },
   });

@@ -29,8 +29,10 @@ export interface TurnStats {
  * `history` is only ever appended to. The API checks that earlier turns
  * (including thinking blocks) come back unchanged, so never edit or
  * reorder past messages.
+ *
+ * `kind` marks the usage log lines of turns no one typed (Phase 5: "wake").
  */
-export async function runTurn(client: Anthropic, history: History, printer: TurnObserver): Promise<TurnStats> {
+export async function runTurn(client: Anthropic, history: History, printer: TurnObserver, kind?: string): Promise<TurnStats> {
   const { features } = getRun();
   // Phase 3: the memory files as loaded when the conversation started (stable, so the cache holds).
   const system = buildSystem(features, connectedApps(), features.memory ? memorySnapshot() : undefined);
@@ -75,7 +77,7 @@ export async function runTurn(client: Anthropic, history: History, printer: Turn
       continue;
     }
 
-    logUsage(message);
+    logUsage(message, kind);
     stats.inputTokens += message.usage.input_tokens;
     stats.outputTokens += message.usage.output_tokens;
     stats.cacheReadTokens += message.usage.cache_read_input_tokens ?? 0;

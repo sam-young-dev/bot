@@ -12,6 +12,7 @@ import { buildSystem, buildSystemPrompt } from "../src/context.js";
 import { createRun, describeFeatures, featuresFor, LATEST_PHASE, RUNS_DIR, setRun } from "../src/phases.js";
 import { confirmAndSend, executeTool, READ_ONLY_TOOLS, SEND_EMAIL_FIELDS } from "../src/integrations/composio.js";
 import { runTool, setExternalTools, toolNames } from "../src/tools/registry.js";
+import { parseInterval } from "../src/startup.js";
 
 /** What each phase should offer the model. Add a row when you add a phase. */
 const EXPECTED_TOOLS: Record<number, string[]> = {
@@ -26,6 +27,12 @@ const EXPECTED_TOOLS: Record<number, string[]> = {
   4: [
     "get_time", "list_files", "read_file", "write_file", "bash",
     "memory_search", "remember", "update_user_profile",
+    "web_search", "web_fetch",
+  ],
+  5: [
+    "get_time", "list_files", "read_file", "write_file", "bash",
+    "memory_search", "remember", "update_user_profile",
+    "schedule_task", "list_tasks", "cancel_task", "send_message",
     "web_search", "web_fetch",
   ],
 };
@@ -115,6 +122,19 @@ async function main() {
   const p4prompt = buildSystemPrompt(p4);
   assert.match(p4prompt, /Each night you dream/);
   assert.equal(p4prompt.replace(/\n\nEach night you dream[^\n]*/, ""), p3prompt);
+  assert.match(p4prompt, /cannot yet message the user on your own/);
+
+  // Phase 5 adds proactivity, and nothing else.
+  const p5 = featuresFor(5);
+  assert.deepEqual({ ...p5, heartbeat: false }, p4);
+  const p5prompt = buildSystemPrompt(p5);
+  assert.doesNotMatch(p5prompt, /cannot yet/, "phase 5 can do everything the earlier phases couldn't");
+  assert.match(p5prompt, /<wake> comes from your scheduler, not the user/);
+  assert.match(p5prompt, /reply NO_REPLY/);
+  assert.equal(createRun(5).paths.schedule, path.join(RUNS_DIR, "phase-5", "schedule.json"));
+  assert.equal(createRun(5).paths.heartbeat, path.join(RUNS_DIR, "phase-5", "memory", "HEARTBEAT.md"));
+  // Earlier phases' prompts don't mention any of it.
+  for (const p of [p1, p2, p3, p4]) assert.doesNotMatch(buildSystemPrompt(p), /schedule_task|send_message|<wake>/);
 
   // The Composio allowlist only names read-only tools.
   const WRITE_WORDS = /SEND|CREATE|DRAFT_|DELETE|UPDATE|PATCH|MODIFY|INSERT|CLEAR|MOVE|TRASH|ADD_|REMOVE|WATCH|STOP|IMPORT|BATCH|REPLY|FORWARD|QUICK_ADD/;
@@ -209,6 +229,18 @@ async function main() {
   assert.equal(parseOptions(script, { npm_config_dream_at: "03:20" })["dream-at"], undefined);
   assert.throws(() => parseOptions([...script, "03:20"], {}), /Unexpected argument "03:20"\. Options go after a --/);
   assert.throws(() => parseOptions(script, npm({ npm_config_dream_at: "true" })), /--dream-at needs a value/);
+  // --heartbeat, with and without the --.
+  assert.equal(parseOptions(["--phase", "5", "--heartbeat", "1m"], {}).heartbeat, "1m");
+  assert.deepEqual(
+    parseOptions(["--phase", "5", "1m", "03:20"], { npm_lifecycle_event: "phase5", npm_config_heartbeat: "true", npm_config_dream_at: "true" }),
+    { phase: "5", "dream-at": "03:20", heartbeat: "1m", fresh: false, help: false },
+  );
+  assert.equal(parseInterval("1m"), 60_000);
+  assert.equal(parseInterval("30m"), 1_800_000);
+  assert.equal(parseInterval("2h"), 7_200_000);
+  assert.equal(parseInterval("45s"), 45_000);
+  assert.throws(() => parseInterval("5s"), /more often than every 30s/);
+  assert.throws(() => parseInterval("soon"), /Expected an interval/);
 
   // --state names can't escape runs/.
   for (const bad of ["..", "../x", "a/b", "C:\\x"]) assert.throws(() => createRun(2, { state: bad }));

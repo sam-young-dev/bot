@@ -2,14 +2,15 @@
 
 A personal bot built one layer at a time. See [PLAN.md](PLAN.md) for the roadmap.
 
-**Current: Phase 4.** Every earlier phase still runs, so you can send two phases the same prompt and see what each layer adds.
+**Current: Phase 5.** Every earlier phase still runs, so you can send two phases the same prompt and see what each layer adds.
 
 | Phase | Run it | Adds |
 |---|---|---|
 | 1 | `npm run phase1` | A terminal chat with a hand-written agent loop and four tools: `get_time`, `list_files`, `read_file` and `write_file` |
 | 2 | `npm run phase2` | `bash` in a sandbox container, Anthropic's server-side `web_search` and `web_fetch`, and Gmail and Google Calendar through Composio (read-only, plus sending email after you approve each one) |
 | 3 | `npm run phase3` | Memory: `SOUL.md`, `IDENTITY.md`, `USER.md` and `MEMORY.md` in the system prompt, a daily log of every exchange, and the `memory_search`, `remember` and `update_user_profile` tools |
-| 4 | `npm run phase4` (or `npm start`) | Dreaming: every night at 3 a.m. (and on `/dream`) the model rewrites `MEMORY.md` from the day's conversations, and the old version is kept as a backup |
+| 4 | `npm run phase4` | Dreaming: every night at 3 a.m. (and on `/dream`) the model rewrites `MEMORY.md` from the day's conversations, and the old version is kept as a backup |
+| 5 | `npm run phase5` (or `npm start`) | Proactivity: the bot speaks first. `schedule_task` for reminders and recurring jobs, a heartbeat that works through a checklist you write in `HEARTBEAT.md`, and `send_message` to reach you |
 
 ## Setup
 
@@ -27,11 +28,12 @@ A personal bot built one layer at a time. See [PLAN.md](PLAN.md) for the roadmap
 npm run phase2 -- --fresh            # wipe runs/phase-2/ and start over
 npm run phase2 -- --state phase-1    # run Phase 2 on Phase 1's files (writes to them)
 npm run phase4 -- --dream-at 2:30pm  # dream at 2:30 p.m. instead of 3 a.m. (or 14:30; "off" turns the nightly dream off)
+npm run phase5 -- --heartbeat 1m     # heartbeat every minute instead of every 30 (30s at least; "off" turns it off, tasks still fire)
 ```
 
 Each phase keeps its own state (the `workspace/` folder its file tools and bash can see, plus `logs/usage.jsonl`) in `runs/phase-N/`, so phases don't see each other's files.
 
-In the chat: `/features` lists the layers and tools that are on, `/memory` shows memory stats (Phase 3+), `/dream` tidies `MEMORY.md` now (Phase 4+), and `/reset`, `/history`, `/help` and `/exit` work as before.
+In the chat: `/features` lists the layers and tools that are on, `/memory` shows memory stats (Phase 3+), `/dream` tidies `MEMORY.md` now (Phase 4+), `/tasks` lists scheduled tasks and `/heartbeat` runs a heartbeat now (Phase 5+), and `/reset`, `/history`, `/help` and `/exit` work as before.
 
 ## Web UI
 
@@ -41,6 +43,7 @@ In the chat: `/features` lists the layers and tools that are on, `/memory` shows
 - **New chat** is the web's `/reset`: a new conversation that picks up what memory saved since the last one. **Features** shows the layers, tools and memory stats.
 - **Sending email** (Phase 2+) waits for you: the email appears at the top of the page with Send and Don't send. No answer in 10 minutes counts as no.
 - **The nightly dream** runs here too (Phase 4), between messages.
+- **Messages the bot sends on its own** (Phase 5) appear above the chat, with a count in the tab title, until you dismiss them. The chat learns about them with your next message.
 - The kite button at the top right is CopilotKit's inspector: it shows the AG-UI events each turn sends.
 
 How it fits together (`src/web/`):
@@ -78,6 +81,12 @@ Phase 4 (compare with Phase 3's memory):
 - Copy Phase 3's state first, since `--state` writes to it: `cp -r runs/phase-3 runs/phase-3-copy` (PowerShell: `Copy-Item -Recurse runs/phase-3 runs/phase-3-copy`).
 - `npm run phase4 -- --state phase-3-copy`, then `/dream`. It shows the diff of `MEMORY.md`: in Phase 3 the file only grows, duplicates included; the dream merges, drops and adds. The old file is in `memory/backups/`.
 - Tell it a few things across a conversation (a plan, a person, the same fact twice), then `/dream` and `/reset`: the tidied facts are now in the prompt.
+
+Phase 5 (also try these in Phase 4 to compare):
+- `ping me in 2 minutes with a joke`. Phase 4 may promise to, but never does; Phase 5 calls `schedule_task`, and two minutes later the joke appears on its own (with a terminal bell), even if you're in the middle of typing.
+- Then reply `haha, explain it`. The chat knows which joke you mean, though the joke was told in a separate wake.
+- `remind me every weekday at 9am to check the sprint board`, then `/tasks`, then `cancel that reminder`.
+- The heartbeat: open `runs/phase-5/memory/HEARTBEAT.md`, uncomment a check (or write one, like `- If a calendar event starts in the next hour, remind me`), and run `/heartbeat` to try it now, or start with `npm run phase5 -- --heartbeat 1m` and watch it. Most heartbeats should end in a dim `NO_REPLY`.
 
 Each step of the loop is printed as it runs: thinking (dim), tool calls (`→`), results (`←`), and token counts at the end of each turn. Server tools are marked `(server)`: Anthropic runs those during the model call, so their results arrive with the reply. Web search may also show `code_execution (server)` calls, which the API uses to filter search results before the model reads them. Token usage for every call is logged to `runs/phase-N/logs/usage.jsonl`, with the phase on each line.
 
@@ -117,6 +126,33 @@ Some details:
 - Dream calls are logged in `usage.jsonl` with `"kind": "dream"`.
 
 To undo a dream, copy the backup over `memory/MEMORY.md`.
+
+## Proactivity (Phase 5)
+
+Phases 1 to 4 only speak when spoken to. Phase 5 can start the conversation. Something has to wake it, and two things do:
+
+| What wakes it | Set up by | When |
+|---|---|---|
+| A **scheduled task** | The bot, with `schedule_task`, when you ask for a reminder or something later or regularly ("every weekday at 9") | At the time, once or `daily` / `weekdays` / `weekly`. Stored in `runs/phase-5/schedule.json` |
+| The **heartbeat** | You, by writing checks in `memory/HEARTBEAT.md` | Every 30 minutes (`--heartbeat` changes it), except 22:00–08:00 |
+
+A wake is an agent turn that nobody typed:
+
+1. The scheduler checks every 15 seconds. When something is due (and no chat turn, dream or other wake is running), it starts a **new, one-message conversation**: the same system prompt, tools and memory as the chat (so it's read from the prompt cache), plus a `<wake>` message saying what's due, the time, and for a heartbeat the checklist, your scheduled tasks and what it already sent you in the last 12 hours.
+2. The model does the work with its usual tools (calendar, email, web, memory…). **You don't see what it writes**; the terminal shows it dimmed as `(note to self)`.
+3. **`send_message` is the only way it reaches you.** A task usually sends one message; a heartbeat usually sends none and ends with `NO_REPLY`.
+4. Whatever it sent is attached to your next chat message (`<messages_you_sent_on_your_own>`), so the chat knows what you're replying to. Wakes that ran a task or sent something are logged in the daily notes, so `memory_search` and the dream see them too.
+
+Why a separate conversation instead of the chat: a heartbeat every half hour inside a long chat would resend the whole chat each time, and pile up `NO_REPLY`s in it.
+
+Some details:
+- **Heartbeats cost nothing until you write checks.** The `HEARTBEAT.md` template's examples are commented out, and a heartbeat with no checks (no bullet points outside `<!-- -->`) is skipped without calling the model. Each one that runs costs a model call, mostly cache reads.
+- **A task fires once, even if the bot was off.** Tasks that came due while the bot wasn't running fire when it starts, and the bot is told how late it is. A repeating task fires once for all the times it missed, then moves to its next time.
+- **It only works while the bot is running.** Keep a terminal open, or run it under `pm2` (`npm i -g pm2`, then `pm2 start npm --name bot -- run phase5`), though with pm2 there's no terminal to type in or see messages. Phase 6's channels (Telegram) fix that.
+- **Typing during a wake** makes your message wait until the wake finishes.
+- **No emails during a wake.** `GMAIL_SEND_EMAIL` needs you there to approve it, so a wake's send is refused. To have a scheduled email, ask the bot to remind you and send it together.
+- Wake calls are logged in `usage.jsonl` with `"kind": "wake"`. `/tasks` shows the heartbeat and the tasks; `/heartbeat` runs one now.
+- The time limits are in `src/config.ts`: `HEARTBEAT_EVERY`, `HEARTBEAT_QUIET_HOURS`, `SCHEDULER_TICK_MS` and `MAX_TASKS`.
 
 ## Gmail and Calendar (Phase 2)
 
@@ -164,7 +200,11 @@ The container gets only the workspace folder (at `/workspace`), 1 GB of memory, 
 | `src/memory/store.ts` | Phase 3: the memory files, the daily notes, and keyword search |
 | `src/tools/memory.ts` | Phase 3: `memory_search`, `remember` and `update_user_profile` |
 | `src/memory/dream.ts` | Phase 4: the dream (collect new notes, call the model, back up and rewrite `MEMORY.md`), the line diff, and the nightly schedule |
-| `memory-templates/` | Phase 3: the starting `SOUL.md`, `IDENTITY.md`, `USER.md` and `MEMORY.md` |
+| `memory-templates/` | Phase 3: the starting `SOUL.md`, `IDENTITY.md`, `USER.md` and `MEMORY.md` (and Phase 5's `HEARTBEAT.md`) |
+| `src/proactive/schedule.ts` | Phase 5: the scheduled tasks in `schedule.json`: add, list, cancel, take the next due one, repeats |
+| `src/proactive/wake.ts` | Phase 5: the `<wake>` messages, running a wake, `HEARTBEAT.md`, quiet hours, and the scheduler loop |
+| `src/proactive/outbox.ts` | Phase 5: where `send_message` delivers (the terminal or the web page; Phase 6's channels plug in here), and the notes attached to your next message |
+| `src/tools/proactive.ts` | Phase 5: `schedule_task`, `list_tasks`, `cancel_task` and `send_message` |
 | `src/tools/` | Tool definitions (Zod schema + `run` + the `feature` that turns them on) and the registry that sends them to the API |
 | `src/tools/bash.ts` | Phase 2: the container sandbox for `bash` |
 | `src/integrations/composio.ts` | Phase 2: the Gmail/Calendar tool list (read-only plus the confirmed send), loading the tools, and running them |

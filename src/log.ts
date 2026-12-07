@@ -31,9 +31,9 @@ export interface TurnObserver {
  * thinking (dim), reply text (normal), tool calls and results (cyan/yellow).
  */
 export class Printer implements TurnObserver {
-  private mode: "none" | "thinking" | "text" = "none";
+  protected mode: "none" | "thinking" | "text" = "none";
 
-  private switchTo(mode: "thinking" | "text") {
+  protected switchTo(mode: "thinking" | "text") {
     if (this.mode !== mode && this.mode !== "none") process.stdout.write("\n");
     if (this.mode !== mode && mode === "thinking") process.stdout.write(dim("(thinking) "));
     this.mode = mode;
@@ -99,6 +99,28 @@ export class Printer implements TurnObserver {
     });
     flush();
   }
+}
+
+/**
+ * Phase 5: prints a wake (a scheduled task or heartbeat) the same way, except
+ * that its text is dimmed and marked: the user never sees it. Only what it
+ * passes to send_message reaches them (see printSent).
+ */
+export class WakePrinter extends Printer {
+  override text(delta: string) {
+    if (this.mode !== "text") {
+      this.switchTo("text");
+      process.stdout.write(dim("(note to self) "));
+    }
+    process.stdout.write(dim(delta));
+  }
+}
+
+/** Phase 5: a message the bot sent on its own, with a terminal bell so it gets noticed. */
+export function printSent(m: { text: string; source: string; at: string }) {
+  const time = new Date(m.at).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+  const magenta = (s: string) => `\x1b[1;35m${s}\x1b[0m`;
+  console.log(`\x07\n${magenta("bot ›")} ${m.text}\n${dim(`       (on its own: ${m.source}, ${time})`)}`);
 }
 
 function preview(s: string, max: number): string {

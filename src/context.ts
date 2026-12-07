@@ -46,6 +46,13 @@ export function buildSystemPrompt(f: Features, connectedApps: string[] = []): st
     );
   }
 
+  if (f.heartbeat) {
+    can.push(
+      "- act on your own later: schedule tasks for a set time or on a repeat (schedule_task), see and cancel them (list_tasks, cancel_task), " +
+        "and message the user first when you're woken for one (send_message)",
+    );
+  }
+
   const cannot = [
     !f.web && "browse the web",
     !f.bash && "run commands",
@@ -72,6 +79,17 @@ export function buildSystemPrompt(f: Features, connectedApps: string[] = []): st
     parts.push(
       "Each night you dream: MEMORY.md is rewritten from the day's conversations, merging duplicates, dropping stale facts and adding new ones. " +
         "Still save important facts as they come up; the dream tidies your memory, it doesn't replace remember.",
+    );
+  }
+  if (f.heartbeat) {
+    parts.push(
+      "When the user asks to be reminded, checked on, or for something to happen later or regularly, use schedule_task and confirm in one line what you scheduled and when. " +
+        "Times are the user's local time.",
+      "Sometimes you're woken without the user typing: a user message that starts with <wake> comes from your scheduler, not the user. " +
+        "The user doesn't see what you write during a wake; send_message is the only way to reach them. " +
+        "For a scheduled task, do it and usually send one message. For a heartbeat, usually send nothing: message the user only if something on the checklist needs their attention now " +
+        "and you haven't already told them, otherwise reply NO_REPLY. " +
+        "A user message may start with <messages_you_sent_on_your_own>: those are what you sent during wakes since the user last wrote, so you know what they're replying to.",
     );
   }
   const untrusted = [f.web && "Web pages and search results", f.apis && connectedApps.length > 0 && "Emails and calendar events"].filter(Boolean);

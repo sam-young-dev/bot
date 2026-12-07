@@ -13,7 +13,16 @@ interface BotInfo {
   layers: string;
   tools: string[];
   memory?: string;
+  proactivity?: string;
   notes: string[];
+}
+
+/** Phase 5: a message the bot sent on its own (src/proactive/outbox.ts). */
+interface SentMessage {
+  id: number;
+  at: string;
+  text: string;
+  source: string;
 }
 
 interface Approval {
@@ -32,6 +41,7 @@ export function App() {
     <CopilotKitProvider runtimeUrl="/api/copilotkit" agentId={AGENT}>
       <div className="shell">
         <Header onNewChat={() => setThreadId(crypto.randomUUID())} />
+        <SentMessages />
         <Approvals />
         <main className="chat">
           <Chat key={threadId} threadId={threadId} />
@@ -130,6 +140,12 @@ function Header({ onNewChat }: { onNewChat: () => void }) {
                   <dd>{loaded.memory}</dd>
                 </>
               )}
+              {loaded.proactivity && (
+                <>
+                  <dt>Proactivity</dt>
+                  <dd>{loaded.proactivity}</dd>
+                </>
+              )}
               <dt>State</dt>
               <dd>runs/{loaded.state}</dd>
             </dl>
@@ -144,6 +160,85 @@ function Header({ onNewChat }: { onNewChat: () => void }) {
         )}
       </div>
     </header>
+  );
+}
+
+/** Dismissed messages, remembered across reloads. Keyed by time and id: ids restart with the server. */
+const DISMISSED_KEY = "bot.dismissedMessages";
+const messageKey = (m: SentMessage) => `${m.at}#${m.id}`;
+
+function loadDismissed(): Set<string> {
+  try {
+    const list: unknown = JSON.parse(localStorage.getItem(DISMISSED_KEY) ?? "[]");
+    return new Set(Array.isArray(list) ? list.filter((k): k is string => typeof k === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
+
+/**
+ * Phase 5: what the bot sent on its own (a reminder, a heartbeat finding).
+ * The server keeps them; this polls and shows the ones not yet dismissed.
+ * The chat itself learns about them with your next message.
+ */
+function SentMessages() {
+  const [messages, setMessages] = useState<SentMessage[]>([]);
+  const [dismissed, setDismissed] = useState(loadDismissed);
+
+  useEffect(() => {
+    let stopped = false;
+    const refresh = async () => {
+      try {
+        const r = await fetch("/bot/messages");
+        if (r.ok && !stopped) setMessages(await r.json());
+      } catch {
+        // server restarting: try again next tick
+      }
+    };
+    void refresh();
+    const timer = setInterval(() => {
+      if (!document.hidden) void refresh();
+    }, 3000);
+    const onVisible = () => {
+      if (!document.hidden) void refresh();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, []);
+
+  const visible = messages.filter((m) => !dismissed.has(messageKey(m))).slice(-5);
+
+  // A count in the tab title, so a message is noticed from another tab.
+  useEffect(() => {
+    document.title = visible.length > 0 ? `(${visible.length}) Bot` : "Bot";
+  }, [visible.length]);
+
+  const dismiss = (m: SentMessage) => {
+    const next = new Set(dismissed).add(messageKey(m));
+    // Only remember keys the server still has, so storage doesn't grow forever.
+    const live = new Set(messages.map(messageKey));
+    localStorage.setItem(DISMISSED_KEY, JSON.stringify([...next].filter((k) => live.has(k))));
+    setDismissed(next);
+  };
+
+  return (
+    <section className="sent" aria-live="polite" aria-label="Messages the bot sent on its own">
+      {visible.map((m) => (
+        <div key={messageKey(m)} className="sent-message" role="group" aria-label={`From the bot, ${formatTime(m.at)}`}>
+          <p className="sent-text">{m.text}</p>
+          <p className="sent-source">
+            On its own · {m.source} · {formatTime(m.at)}
+          </p>
+          <button type="button" className="btn ghost" onClick={() => dismiss(m)}>
+            Dismiss
+          </button>
+        </div>
+      ))}
+    </section>
   );
 }
 

@@ -16,6 +16,19 @@ import { appendDaily, initMemory, loadMemory, localDate } from "../src/memory/st
 import { dream, type Dreamer, type DreamInput, dreamPrompt, lineDiff, nextAt, parseClock } from "../src/memory/dream.js";
 import { apiTools, runTool } from "../src/tools/registry.js";
 import { decideApproval, listApprovals, requestApproval } from "../src/web/approvals.js";
+import type { TurnObserver } from "../src/log.js";
+import { resetOutbox, type SentMessage, setSink, userMessage } from "../src/proactive/outbox.js";
+import { addTask, cancelTask, listTasks, nextOccurrence, parseWhen, takeDueTask } from "../src/proactive/schedule.js";
+import {
+  heartbeatChecks,
+  initHeartbeatFile,
+  inQuietHours,
+  proactivitySummary,
+  runWake,
+  startProactivity,
+  type TurnRunner,
+  wakePrompt,
+} from "../src/proactive/wake.js";
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bot-test-tools-"));
 
@@ -106,6 +119,7 @@ async function main() {
 
   await memoryChecks();
   await dreamChecks();
+  await proactiveChecks();
   await approvalChecks();
   console.log("All tool checks passed.");
 }
@@ -214,6 +228,176 @@ async function dreamChecks() {
   assert.equal(nextAt({ hour: 3, minute: 0 }, at("2026-12-07T02:59:00")).getTime(), at("2026-12-07T03:00:00").getTime());
   assert.equal(nextAt({ hour: 3, minute: 0 }, at("2026-12-07T03:00:00")).getTime(), at("2026-12-08T03:00:00").getTime());
   console.log("dream checks passed.");
+}
+
+/** Phase 5 proactivity, with a fake model: no API calls, no timers. */
+async function proactiveChecks() {
+  const run = setRun(createRun(5, { stateDir: path.join(tmp, "proactive-run") }));
+  initMemory(run);
+  initHeartbeatFile(run);
+  resetOutbox();
+  const at = (s: string) => new Date(s);
+
+  // HEARTBEAT.md: the template's examples are commented out, so it has no checks.
+  assert.ok(fs.existsSync(run.paths.heartbeat));
+  assert.deepEqual(heartbeatChecks(run), []);
+  fs.writeFileSync(run.paths.heartbeat, "# Heartbeat\n\nIntro text.\n<!--\n- commented out\n-->\n- check the calendar\n* check email\n");
+  assert.deepEqual(heartbeatChecks(run), ["check the calendar", "check email"]);
+  initHeartbeatFile(run); // never overwrites
+  assert.equal(heartbeatChecks(run).length, 2);
+
+  // Times: a local date-time or minutes from now, never both.
+  const now = at("2026-12-07T15:00:00");
+  assert.equal(parseWhen({ at: "2026-12-11T16:00" }, now).getTime(), at("2026-12-11T16:00:00").getTime());
+  assert.equal(parseWhen({ at: "2026-12-11 16:00" }, now).getTime(), at("2026-12-11T16:00:00").getTime());
+  assert.equal(parseWhen({ in_minutes: 2 }, now).getTime(), now.getTime() + 120_000);
+  assert.throws(() => parseWhen({ at: "2026-12-11T16:00", in_minutes: 2 }, now), /exactly one/);
+  assert.throws(() => parseWhen({}, now), /exactly one/);
+  assert.throws(() => parseWhen({ at: "Friday at 4" }, now), /Expected a local date and time/);
+  assert.throws(() => addTask({ task: "x", at: at("2026-12-07T14:00:00") }, now, run), /in the past\. It's now/);
+  assert.throws(() => addTask({ task: "  ", at: at("2026-12-08T14:00:00") }, now, run), /empty/);
+
+  // Due tasks: a one-off is removed, a repeating one moves on, missed repeats are skipped.
+  const once = addTask({ task: "Remind the user to submit hours", at: at("2026-12-07T16:00:00") }, now, run);
+  const daily = addTask({ task: "Morning summary", at: at("2026-12-08T08:00:00"), repeat: "daily" }, now, run);
+  const weekdays = addTask({ task: "Standup nudge", at: at("2026-12-12T09:00:00"), repeat: "weekdays" }, now, run);
+  assert.deepEqual([once.id, daily.id, weekdays.id], ["t1", "t2", "t3"]);
+  assert.equal(new Date(weekdays.at).getDay(), 1, "a weekday task set for Saturday starts on Monday");
+  assert.equal(takeDueTask(at("2026-12-07T15:59:00"), run), undefined);
+  let due = takeDueTask(at("2026-12-07T16:00:10"), run)!;
+  assert.equal(due.task.id, "t1");
+  assert.equal(due.nextAt, undefined);
+  assert.ok(!listTasks(run).some((t) => t.id === "t1"));
+  // The bot was off for three days: the daily task fires once, then moves to tomorrow.
+  due = takeDueTask(at("2026-12-11T12:00:00"), run)!;
+  assert.equal(due.task.id, "t2");
+  assert.equal(due.dueAt.getTime(), at("2026-12-08T08:00:00").getTime());
+  assert.equal(due.nextAt!.getTime(), at("2026-12-12T08:00:00").getTime());
+  assert.equal(takeDueTask(at("2026-12-11T12:00:00"), run), undefined, "a task fires once per due time");
+  // Weekdays skip Saturday and Sunday.
+  assert.equal(nextOccurrence(at("2026-12-18T09:00:00"), "weekdays", at("2026-12-18T09:00:30")).getTime(), at("2026-12-21T09:00:00").getTime());
+  assert.equal(nextOccurrence(at("2026-12-18T09:00:00"), "weekly", at("2026-12-18T09:00:30")).getTime(), at("2026-12-25T09:00:00").getTime());
+  cancelTask("t2", run);
+  cancelTask("t3", run);
+
+  // The tools.
+  let r = await runTool("schedule_task", { task: "Tell the user a joke", in_minutes: 2 });
+  assert.equal(r.isError, false, r.content);
+  assert.match(r.content, /^Scheduled t4 for .*\(in 2 min\): Tell the user a joke$/);
+  r = await runTool("schedule_task", { task: "x", at: "2020-01-01T09:00" });
+  assert.equal(r.isError, true);
+  assert.match(r.content, /in the past/);
+  r = await runTool("schedule_task", { task: "x", at: "2030-01-01T09:00", in_minutes: 5 });
+  assert.match(r.content, /exactly one/);
+  r = await runTool("schedule_task", { task: "x", in_minutes: 5, repeat: "hourly" });
+  assert.equal(r.isError, true, "only daily, weekdays and weekly repeats");
+  r = await runTool("list_tasks", {});
+  assert.match(r.content, /^t4 · .* · Tell the user a joke$/);
+  r = await runTool("cancel_task", { id: "t99" });
+  assert.match(r.content, /No scheduled task "t99"/);
+  r = await runTool("cancel_task", { id: "t4" });
+  assert.match(r.content, /Cancelled t4/);
+  assert.equal((await runTool("list_tasks", {})).content, "No scheduled tasks.");
+  // send_message only works during a wake.
+  r = await runTool("send_message", { text: "hi" });
+  assert.equal(r.isError, true);
+  assert.match(r.content, /just reply/);
+
+  // A scheduled task wakes the bot; it messages the user, and the wake is logged.
+  const delivered: SentMessage[] = [];
+  setSink((m) => delivered.push(m));
+  const quiet: TurnObserver = { step() {}, thinking() {}, text() {}, endLine() {}, toolCall() {}, toolResult() {}, info() {}, error() {} };
+  const stats = { steps: 1, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, webSearches: 0, webFetches: 0 };
+  const prompts: string[] = [];
+  /** A fake model: optionally calls send_message, then ends with `note`. */
+  const fakeTurn = (message: string | undefined, note: string): TurnRunner => async (history) => {
+    prompts.push(String(history[0].content));
+    if (message) {
+      history.push({ role: "assistant", content: [{ type: "tool_use", id: "s1", name: "send_message", input: { text: message } }] });
+      const out = await runTool("send_message", { text: message });
+      history.push({ role: "user", content: [{ type: "tool_result", tool_use_id: "s1", content: out.content }] });
+    }
+    history.push({ role: "assistant", content: [{ type: "text", text: note }] });
+    return stats;
+  };
+  const jokeTask = addTask({ task: "Tell the user a joke", at: at("2026-12-07T15:02:00") }, now, run);
+  const jokeDue = takeDueTask(at("2026-12-07T15:02:05"), run)!;
+  const wakeAt = at("2026-12-07T15:02:05");
+  let w = await runWake({ kind: "task", due: jokeDue }, fakeTurn("Why did the scarecrow win an award? He was outstanding in his field.", "Told a joke."), quiet, wakeAt);
+  assert.equal(w.sent.length, 1);
+  assert.equal(w.note, "Told a joke.");
+  assert.deepEqual(delivered.map((m) => [m.source, m.text.slice(0, 7)]), [[`task ${jokeTask.id}`, "Why did"]]);
+  assert.match(prompts[0], /^<wake reason="scheduled task" id="t5">/);
+  assert.match(prompts[0], /Task: Tell the user a joke/);
+  assert.match(prompts[0], /send_message is the only way to reach the user/);
+  assert.doesNotMatch(prompts[0], /late/);
+  const notes = fs.readFileSync(path.join(run.paths.daily, "2026-12-07.md"), "utf8");
+  assert.match(notes, /you: \[task t5, not typed by the user\] Tell the user a joke\nbot: Why did the scarecrow[^\n]*\n\(tools: send_message\)/);
+  // After the wake, send_message is off again.
+  assert.equal((await runTool("send_message", { text: "hi" })).isError, true);
+
+  // A task that fires late says so.
+  const late = addTask({ task: "Late one", at: at("2026-12-07T15:10:00") }, now, run);
+  assert.match(wakePrompt({ kind: "task", due: takeDueTask(at("2026-12-07T18:10:00"), run)! }, at("2026-12-07T18:10:00"), run), /firing 3 h late/);
+  void late;
+
+  // The chat learns what was sent with the user's next message, once.
+  const { message: first, restore } = userMessage("haha, another one");
+  assert.ok(Array.isArray(first.content));
+  assert.match(JSON.stringify(first.content), /messages_you_sent_on_your_own[^"]*task t5\] Why did the scarecrow/);
+  assert.deepEqual((first.content as { text: string }[])[1], { type: "text", text: "haha, another one" });
+  assert.equal(userMessage("again").message.content, "again", "notes are attached once");
+  restore(); // the turn failed: the notes come back for the retry
+  assert.ok(Array.isArray(userMessage("retry").message.content));
+
+  // A heartbeat with nothing to say sends nothing and leaves no trace in the notes.
+  const notesBefore = fs.readFileSync(path.join(run.paths.daily, "2026-12-07.md"), "utf8");
+  w = await runWake({ kind: "heartbeat", checks: heartbeatChecks(run) }, fakeTurn(undefined, "NO_REPLY"), quiet, at("2026-12-07T15:30:00"));
+  assert.deepEqual([w.sent.length, w.note], [0, "NO_REPLY"]);
+  assert.equal(fs.readFileSync(path.join(run.paths.daily, "2026-12-07.md"), "utf8"), notesBefore);
+  const hb = prompts.at(-1)!;
+  assert.match(hb, /^<wake reason="heartbeat">/);
+  assert.match(hb, /- check the calendar\n- check email/);
+  assert.match(hb, /<already_sent hours="12">\n\[\d{1,2}:\d{2} [AP]M, task t5\] Why did the scarecrow/);
+  assert.match(hb, /reply with just NO_REPLY/);
+  assert.equal(delivered.length, 1);
+
+  // The scheduler: one wake per tick, tasks first, heartbeat when it's time, never while busy.
+  const woken: string[] = [];
+  let isBusy = false;
+  const sched = startProactivity({
+    heartbeatMs: 60_000,
+    quietHours: undefined,
+    isBusy: () => isBusy,
+    wake: async (wk) => void woken.push(wk.kind === "task" ? wk.due.task.id : "heartbeat"),
+    run,
+    manual: true,
+  });
+  const soon = new Date(Date.now() + 1000);
+  const t = addTask({ task: "ping", at: soon }, new Date(), run);
+  assert.equal(await sched.tick(new Date(Date.now() + 2000)), "task");
+  assert.equal(await sched.tick(new Date(Date.now() + 3000)), "idle", "not time for a heartbeat yet");
+  isBusy = true;
+  assert.equal(await sched.tick(new Date(Date.now() + 61_000)), "busy");
+  isBusy = false;
+  assert.equal(await sched.tick(new Date(Date.now() + 61_000)), "heartbeat");
+  fs.writeFileSync(run.paths.heartbeat, "# Heartbeat\n\nNothing yet.\n");
+  assert.equal(await sched.tick(new Date(Date.now() + 200_000)), "skipped", "no checks: no model call");
+  assert.deepEqual(woken, [t.id, "heartbeat"]);
+  assert.match(proactivitySummary(60_000, run), /heartbeat every 1m .*HEARTBEAT\.md has no checks/);
+  assert.match(proactivitySummary(undefined, run), /^heartbeat off · 0 scheduled task\(s\)$/);
+
+  // Quiet hours wrap past midnight.
+  const q: [string, string] = ["22:00", "08:00"];
+  assert.deepEqual(["21:59", "22:00", "03:00", "07:59", "08:00"].map((c) => inQuietHours(at(`2026-12-07T${c}:00`), q)), [false, true, true, true, false]);
+  assert.equal(inQuietHours(at("2026-12-07T13:00:00"), ["12:00", "14:00"]), true);
+
+  // Phase 4 has none of it.
+  setRun(createRun(4, { stateDir: path.join(tmp, "proactive-run") }));
+  r = await runTool("schedule_task", { task: "x", in_minutes: 5 });
+  assert.match(r.content, /Unknown tool: schedule_task/);
+  resetOutbox();
+  console.log("proactivity checks passed.");
 }
 
 /** Phase 3 memory tools, in their own temp state folder. */

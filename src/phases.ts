@@ -9,7 +9,7 @@ import path from "node:path";
  */
 
 /** The newest phase that's been built. `npm start` runs this one. */
-export const LATEST_PHASE = 4;
+export const LATEST_PHASE = 5;
 
 /** Project root (where you run `npm start`). */
 export const ROOT = process.cwd();
@@ -30,7 +30,7 @@ export interface Features {
   memory: boolean;
   /** Phase 4: the nightly MEMORY.md rewrite and /dream. */
   dreaming: boolean;
-  /** Phase 5: heartbeat and scheduled tasks. */
+  /** Phase 5: proactivity: the heartbeat, scheduled tasks, and send_message. */
   heartbeat: boolean;
   /** Phase 6: which channels the bot listens on. */
   channels: string[];
@@ -54,6 +54,7 @@ PHASES[1] = {
 PHASES[2] = { ...PHASES[1], bash: true, web: true, apis: true, sendEmail: true };
 PHASES[3] = { ...PHASES[2], memory: true };
 PHASES[4] = { ...PHASES[3], dreaming: true };
+PHASES[5] = { ...PHASES[4], heartbeat: true };
 
 export function featuresFor(phase: number): Features {
   const features = PHASES[phase];
@@ -89,6 +90,10 @@ export interface RunPaths {
   memory: string;
   /** Phase 3: one raw log per day, memory/daily/YYYY-MM-DD.md. */
   daily: string;
+  /** Phase 5: the scheduled tasks. */
+  schedule: string;
+  /** Phase 5: the heartbeat checklist you write. In memory/, so the file tools and bash can't change it. */
+  heartbeat: string;
 }
 
 /** Everything about the bot that's fixed when it starts. */
@@ -110,6 +115,8 @@ export function pathsFor(stateDir: string): RunPaths {
     usageLog: path.join(logs, "usage.jsonl"),
     memory,
     daily: path.join(memory, "daily"),
+    schedule: path.join(stateDir, "schedule.json"),
+    heartbeat: path.join(memory, "HEARTBEAT.md"),
   };
 }
 

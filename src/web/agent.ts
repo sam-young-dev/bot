@@ -7,6 +7,7 @@ import { Printer, type TurnObserver } from "../log.js";
 import { type History, runTurn } from "../loop.js";
 import { appendDaily, loadMemory } from "../memory/store.js";
 import { getRun } from "../phases.js";
+import { userMessage } from "../proactive/outbox.js";
 import { describeError } from "../startup.js";
 
 /**
@@ -25,15 +26,29 @@ import { describeError } from "../startup.js";
 const threads = new Map<string, History>();
 
 /**
- * One turn at a time across all threads. The memory files and the bash
- * sandbox are shared, and the terminal never runs two turns at once either.
+ * One turn at a time across all threads, wakes included (Phase 5). The memory
+ * files and the bash sandbox are shared, and the terminal never runs two
+ * turns at once either.
  */
 let queue: Promise<unknown> = Promise.resolve();
-let busy = false;
+let pending = 0;
 
-/** True while a turn is running or waiting (the nightly dream waits for this). */
+/** True while a turn or wake is running or waiting (the nightly dream and the scheduler wait for this). */
 export function turnInProgress(): boolean {
-  return busy;
+  return pending > 0;
+}
+
+/** Runs `fn` after every turn already queued. */
+export function runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+  pending++;
+  const job = queue.then(fn);
+  queue = job
+    .then(
+      () => {},
+      () => {},
+    )
+    .finally(() => pending--);
+  return job;
 }
 
 export class BotAgent extends AbstractAgent {
@@ -56,9 +71,10 @@ export class BotAgent extends AbstractAgent {
       };
       emit({ type: EventType.RUN_STARTED, threadId: input.threadId, runId: input.runId } as BaseEvent);
 
-      busy = true;
-      const job = queue.then(() => this.runOne(input, emit, subscriber));
-      queue = job.catch(() => {}).finally(() => (busy = false));
+      void runExclusive(() => this.runOne(input, emit, subscriber)).catch((err) => {
+        emit({ type: EventType.RUN_ERROR, message: describeError(err) } as BaseEvent);
+        subscriber.complete();
+      });
 
       // Closing the page or pressing stop only stops the events: a turn that
       // has started runs to the end, so its tool results stay in the history.
@@ -88,7 +104,9 @@ export class BotAgent extends AbstractAgent {
 
     const observer = new AgUiObserver(emit);
     const turnStart = history.length;
-    history.push({ role: "user", content: text });
+    // Phase 5: anything the bot sent on its own since the last message rides along in front of it.
+    const { message: userMsg, restore } = userMessage(text);
+    history.push(userMsg);
     try {
       const stats = await runTurn(this.client, history, observer);
       observer.endLine();
@@ -104,7 +122,10 @@ export class BotAgent extends AbstractAgent {
     } catch (err) {
       observer.endLine();
       // Same rule as the terminal: drop an unanswered message so a retry starts clean.
-      if (history.at(-1)?.role === "user" && history.at(-1)?.content === text) history.pop();
+      if (history.at(-1) === userMsg) {
+        history.pop();
+        restore();
+      }
       const message = describeError(err);
       new Printer().error(message);
       emit({ type: EventType.RUN_ERROR, message } as BaseEvent);

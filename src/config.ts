@@ -48,3 +48,22 @@ export const DREAM_EFFORT: "low" | "medium" | "high" | "xhigh" | "max" = "medium
 
 /** Phase 4 dreaming: when the nightly dream runs (local time, 24-hour). Override with --dream-at. */
 export const DREAM_AT = "03:00";
+
+/**
+ * Phase 5 heartbeat: how often the bot wakes to go through HEARTBEAT.md.
+ * Override with --heartbeat (e.g. 1m to watch it work, or "off").
+ */
+export const HEARTBEAT_EVERY = "30m";
+
+/**
+ * Phase 5 heartbeat: no heartbeats between these local times (they cost a
+ * model call each, and nobody wants a 3 a.m. nudge). Scheduled tasks still
+ * fire. Set to undefined to heartbeat around the clock.
+ */
+export const HEARTBEAT_QUIET_HOURS: [from: string, to: string] | undefined = ["22:00", "08:00"];
+
+/** Phase 5: how often the scheduler checks for due tasks and heartbeats. */
+export const SCHEDULER_TICK_MS = 15_000;
+
+/** Phase 5: the most tasks that can be scheduled at once. */
+export const MAX_TASKS = 50;

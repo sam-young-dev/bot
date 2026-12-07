@@ -149,8 +149,10 @@ const ENTRY_HEADING = /^## (\d{2}:\d{2}:\d{2})$/m;
  * bot's final reply, and which tools it used along the way.
  * `turn` is the messages this exchange added to the history (assistant
  * messages and tool results; the user message itself is `userText`).
+ * `replyOverride` replaces the reply (Phase 5 wakes log what send_message
+ * sent, since the user never sees a wake's own text).
  */
-export async function appendDaily(userText: string, turn: Anthropic.Beta.BetaMessageParam[], now = new Date()) {
+export async function appendDaily(userText: string, turn: Anthropic.Beta.BetaMessageParam[], now = new Date(), replyOverride?: string) {
   const tools: string[] = [];
   let reply = "";
   for (const m of turn) {
@@ -161,6 +163,7 @@ export async function appendDaily(userText: string, turn: Anthropic.Beta.BetaMes
       if (b.type === "tool_use" || b.type === "server_tool_use") tools.push(b.name);
     }
   }
+  if (replyOverride !== undefined) reply = replyOverride;
   const lines = [`## ${localTime(now)}`, `you: ${userText.trim()}`, `bot: ${reply || "(no reply)"}`];
   if (tools.length > 0) lines.push(`(tools: ${[...new Set(tools)].join(", ")})`);
   const file = path.join(getRun().paths.daily, `${localDate(now)}.md`);

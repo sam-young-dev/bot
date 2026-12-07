@@ -8,8 +8,9 @@ import react from "@vitejs/plugin-react";
 import { createServer as createVite } from "vite";
 import { CopilotRuntime, InMemoryAgentRunner } from "@copilotkit/runtime/v2";
 import { createCopilotExpressHandler } from "@copilotkit/runtime/v2/express";
-import { DREAM_AT, EFFORT, MODEL } from "../config.js";
-import { Printer } from "../log.js";
+import { DREAM_AT, EFFORT, HEARTBEAT_EVERY, MODEL } from "../config.js";
+import { Printer, printSent, WakePrinter } from "../log.js";
+import { runTurn } from "../loop.js";
 import { claudeDreamer, dream, parseClock, scheduleDaily } from "../memory/dream.js";
 import { initMemory, loadMemory, memorySummary } from "../memory/store.js";
 import { loadGoogleTools, TOOLKIT_LABELS } from "../integrations/composio.js";
@@ -17,7 +18,9 @@ import { describeFeatures, LATEST_PHASE, ROOT } from "../phases.js";
 import { describeError, startRun } from "../startup.js";
 import { stopSandbox } from "../tools/bash.js";
 import { setExternalTools, toolNames } from "../tools/registry.js";
-import { BotAgent, turnInProgress } from "./agent.js";
+import { inWake, type SentMessage, setSink } from "../proactive/outbox.js";
+import { initHeartbeatFile, proactivitySummary, runWake, startProactivity } from "../proactive/wake.js";
+import { BotAgent, runExclusive, turnInProgress } from "./agent.js";
 import { decideApproval, listApprovals, requestApproval } from "./approvals.js";
 
 /**
@@ -28,6 +31,7 @@ import { decideApproval, listApprovals, requestApproval } from "./approvals.js";
  *   /api/copilotkit   CopilotKit runtime, with the bot registered as agent "bot"
  *   /bot/info         phase, model and tools, for the page header
  *   /bot/approvals    emails waiting for your OK (the terminal's y/N)
+ *   /bot/messages     messages the bot sent on its own (Phase 5)
  *   everything else   the React page in web/, served by Vite (hot reload)
  */
 
@@ -36,6 +40,7 @@ const USAGE = `Usage: npm run web [-- options]
   --state NAME      use another state folder under runs/, e.g. --state phase-1
   --fresh           delete this phase's state folder (runs/phase-N/) and start over
   --dream-at TIME   when the nightly dream runs: 15:20, 3:20pm, or "off" (Phase 4+, default ${DREAM_AT})
+  --heartbeat EVERY how often the heartbeat runs: 1m, 30m, 2h, or "off" (Phase 5+, default ${HEARTBEAT_EVERY})
 Environment: BOT_WEB_PORT (default 4111). The page only listens on 127.0.0.1.`;
 
 const PORT = Number(process.env.BOT_WEB_PORT ?? 4111);
@@ -51,7 +56,7 @@ async function main() {
     console.error(USAGE);
     process.exit(1);
   }
-  const { run, dreamClock } = started;
+  const { run, dreamClock, heartbeatMs } = started;
   process.on("exit", stopSandbox);
 
   const client = new Anthropic();
@@ -63,6 +68,10 @@ async function main() {
     const google = await loadGoogleTools({
       sendEmail: run.features.sendEmail,
       confirm: async (summary) => {
+        if (inWake()) {
+          printer.info("(The bot tried to send an email on its own during a wake. Not sent: emails need you there to approve them.)");
+          return false;
+        }
         printer.info(`\n──── email to send (approve it in the browser) ────\n${summary}`);
         const yes = await requestApproval(summary);
         printer.info(yes ? "Sending." : "Not sent.");
@@ -95,6 +104,38 @@ async function main() {
     });
   }
 
+  // Phase 5: proactivity. Messages the bot sends on its own are kept for the
+  // page to fetch, and printed here. Wakes queue with chat turns, one at a time.
+  const sentMessages: SentMessage[] = [];
+  if (run.features.heartbeat) {
+    initHeartbeatFile(run);
+    const wakePrinter = new WakePrinter();
+    setSink((m) => {
+      sentMessages.push(m);
+      if (sentMessages.length > 100) sentMessages.shift();
+      wakePrinter.endLine();
+      printSent(m);
+    });
+    startProactivity({
+      heartbeatMs,
+      isBusy: turnInProgress,
+      wake: (wake) =>
+        runExclusive(async () => {
+          printer.info(
+            wake.kind === "task" ? `\n(woken by scheduled task ${wake.due.task.id}: ${wake.due.task.task})` : "\n(heartbeat)",
+          );
+          try {
+            const r = await runWake(wake, (h, o) => runTurn(client, h, o, "wake"), wakePrinter);
+            wakePrinter.endLine();
+            printer.info(`[wake: ${r.sent.length} message(s) sent · ${r.stats.steps} step(s)]`);
+          } catch (err) {
+            printer.error(`Wake failed: ${describeError(err)}`);
+          }
+        }),
+      onError: (err) => printer.error(`Scheduler: ${describeError(err)}`),
+    });
+  }
+
   const runtime = new CopilotRuntime({
     agents: { bot: new BotAgent(client) },
     runner: new InMemoryAgentRunner(),
@@ -115,10 +156,12 @@ async function main() {
       layers: describeFeatures(run.features),
       tools: toolNames(run.features),
       memory: run.features.memory ? memorySummary(run) : undefined,
+      proactivity: run.features.heartbeat ? proactivitySummary(heartbeatMs) : undefined,
       notes: apiNotes,
     });
   });
   app.get("/bot/approvals", (_req, res) => res.json(listApprovals()));
+  app.get("/bot/messages", (_req, res) => res.json(sentMessages));
   app.post("/bot/approvals/:id", express.json(), (req, res) => {
     const ok = decideApproval(req.params.id, req.body?.approve === true);
     res.status(ok ? 200 : 404).json({ ok });

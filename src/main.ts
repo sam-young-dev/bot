@@ -3,8 +3,8 @@ import "./env.js";
 import path from "node:path";
 import readline from "node:readline/promises";
 import Anthropic from "@anthropic-ai/sdk";
-import { DREAM_AT, EFFORT, MODEL } from "./config.js";
-import { Printer } from "./log.js";
+import { DREAM_AT, EFFORT, HEARTBEAT_EVERY, MODEL } from "./config.js";
+import { Printer, printSent, WakePrinter } from "./log.js";
 import { type History, runTurn } from "./loop.js";
 import { describeFeatures, LATEST_PHASE, ROOT, type Run } from "./phases.js";
 import { describeError, startRun } from "./startup.js";
@@ -13,21 +13,27 @@ import { loadGoogleTools, TOOLKIT_LABELS } from "./integrations/composio.js";
 import { setExternalTools, toolNames } from "./tools/registry.js";
 import { appendDaily, initMemory, loadMemory, memorySummary } from "./memory/store.js";
 import { claudeDreamer, dream, type DreamResult, lineDiff, parseClock, readDreamState, scheduleDaily } from "./memory/dream.js";
+import { inWake, setSink, userMessage } from "./proactive/outbox.js";
+import { describeTasks, listTasks } from "./proactive/schedule.js";
+import { heartbeatChecks, initHeartbeatFile, proactivitySummary, runWake, startProactivity, type Wake } from "./proactive/wake.js";
 
 const USAGE = `Usage: npm run phaseN [-- options]   (or: tsx src/main.ts [options])
   --phase N         which phase to run (default: BOT_PHASE, else ${LATEST_PHASE})
   --state NAME      use another state folder under runs/, e.g. --state phase-1
   --fresh           delete this phase's state folder (runs/phase-N/) and start over
-  --dream-at TIME   when the nightly dream runs: 15:20, 3:20pm, or "off" (Phase 4+, default ${DREAM_AT})`;
+  --dream-at TIME   when the nightly dream runs: 15:20, 3:20pm, or "off" (Phase 4+, default ${DREAM_AT})
+  --heartbeat EVERY how often the heartbeat runs: 1m, 30m, 2h, or "off" (Phase 5+, default ${HEARTBEAT_EVERY})`;
 
 const HELP = `Commands:
-  /reset     start a new conversation
-  /history   show how many messages are in the conversation
-  /features  show which layers are on in this phase, and the tools
-  /memory    show memory folder stats (Phase 3+)
-  /dream     tidy MEMORY.md now and show what changed (Phase 4+)
-  /help      show this list
-  /exit      quit (or press Ctrl+C)`;
+  /reset      start a new conversation
+  /history    show how many messages are in the conversation
+  /features   show which layers are on in this phase, and the tools
+  /memory     show memory folder stats (Phase 3+)
+  /dream      tidy MEMORY.md now and show what changed (Phase 4+)
+  /tasks      show scheduled tasks and the heartbeat (Phase 5+)
+  /heartbeat  run a heartbeat now (Phase 5+)
+  /help       show this list
+  /exit       quit (or press Ctrl+C)`;
 
 function featureSummary(run: Run): string {
   return `Layers: ${describeFeatures(run.features)}\nTools: ${toolNames(run.features).join(", ")}`;
@@ -36,8 +42,9 @@ function featureSummary(run: Run): string {
 async function main() {
   let run: Run;
   let dreamClock: string | undefined;
+  let heartbeatMs: number | undefined;
   try {
-    ({ run, dreamClock } = startRun(USAGE));
+    ({ run, dreamClock, heartbeatMs } = startRun(USAGE));
   } catch (err) {
     console.error(err instanceof Error ? err.message : String(err));
     console.error(USAGE);
@@ -64,6 +71,10 @@ async function main() {
   /** Shows an email the bot wants to send and waits for y/N. Anything but "y"/"yes" is a no. */
   const confirmSend = async (summary: string): Promise<boolean> => {
     printer.endLine();
+    if (inWake()) {
+      printer.info("(The bot tried to send an email on its own during a wake. Not sent: emails need you there to approve them.)");
+      return false;
+    }
     console.log(`\n──── email to send ────\n${summary}\n───────────────────────`);
     if (closed) return false;
     try {
@@ -92,9 +103,13 @@ async function main() {
     loadMemory();
   }
 
-  // The nightly dream waits while a turn is running, and only one dream runs at a time.
+  // One thing at a time: a chat turn, a dream or a wake. Background jobs
+  // (the dream, wakes) skip a check while something runs; a message you type
+  // during a wake waits for it to finish.
   let inTurn = false;
   let inDream = false;
+  let wakeRunning: Promise<void> | undefined;
+  const busy = () => inTurn || inDream || wakeRunning !== undefined;
   const dreaming = run.features.memory && run.features.dreaming;
   const dreamer = claudeDreamer(client);
 
@@ -116,10 +131,52 @@ async function main() {
   let nightly: ReturnType<typeof scheduleDaily> | undefined;
   if (dreaming && dreamClock) {
     nightly = scheduleDaily(parseClock(dreamClock), async () => {
-      if (inTurn || inDream) return false; // busy: try again in 30 seconds
+      if (busy()) return false; // try again in 30 seconds
       await runDream("nightly");
       if (!closed) rl.prompt(true);
       return true;
+    });
+  }
+
+  // Phase 5: proactivity. Messages the bot sends on its own print here;
+  // the wake itself prints dimmed, like a note to self.
+  const wakePrinter = new WakePrinter();
+  const doWake = (wake: Wake, fromCommand = false): Promise<void> => {
+    const job = (async () => {
+      printer.info(
+        wake.kind === "task"
+          ? `\n(woken by scheduled task ${wake.due.task.id}: ${wake.due.task.task})`
+          : `\n(heartbeat: going through ${wake.checks.length} check(s) in HEARTBEAT.md)`,
+      );
+      try {
+        const r = await runWake(wake, (h, o) => runTurn(client, h, o, "wake"), wakePrinter);
+        wakePrinter.endLine();
+        printer.info(
+          `[wake: ${r.sent.length} message(s) sent · ${r.stats.steps} step(s) · ${r.stats.inputTokens} in (${r.stats.cacheReadTokens} cached) · ${r.stats.outputTokens} out]`,
+        );
+      } catch (err) {
+        printer.error(`Wake failed: ${describeError(err)}`);
+      }
+      if (!closed && !fromCommand) rl.prompt(true);
+    })();
+    wakeRunning = job;
+    return job.finally(() => {
+      if (wakeRunning === job) wakeRunning = undefined;
+    });
+  };
+
+  let proactivity: ReturnType<typeof startProactivity> | undefined;
+  if (run.features.heartbeat) {
+    initHeartbeatFile(run);
+    setSink((m) => {
+      wakePrinter.endLine();
+      printSent(m);
+    });
+    proactivity = startProactivity({
+      heartbeatMs,
+      isBusy: busy,
+      wake: (w) => doWake(w),
+      onError: (err) => printer.error(`Scheduler: ${describeError(err)}`),
     });
   }
 
@@ -128,6 +185,7 @@ async function main() {
   for (const note of apiNotes) console.log(note);
   if (run.features.memory) console.log(`Memory: ${path.relative(ROOT, run.paths.memory)} · ${memorySummary(run)}`);
   if (dreaming) console.log(`Dreaming: ${dreamSummary(run, nightly?.next())}`);
+  if (proactivity) console.log(`Proactivity: ${proactivitySummary(heartbeatMs)}`);
   console.log(`State: ${path.relative(ROOT, run.paths.state)}${run.stateName !== `phase-${run.phase}` ? " (borrowed)" : ""}`);
   console.log(`Type a message, or /help.\n`);
 
@@ -140,6 +198,12 @@ async function main() {
       throw err;
     }
     if (!input) continue;
+
+    // A wake started while you were typing: let it finish first.
+    if (wakeRunning) {
+      printer.info("(waiting for the bot to finish what it's doing on its own…)");
+      while (wakeRunning) await wakeRunning;
+    }
 
     if (input === "/exit") break;
     if (input === "/help") {
@@ -172,13 +236,34 @@ ${dreaming ? `Dreaming: ${dreamSummary(run, nightly?.next())}\n` : ""}The files 
       else console.log(run.features.memory ? "Dreaming is off in this phase (it starts in Phase 4)." : "Memory is off in this phase.");
       continue;
     }
+    if (input === "/tasks") {
+      if (!proactivity) console.log("Proactivity is off in this phase (it starts in Phase 5).");
+      else console.log(`${proactivitySummary(heartbeatMs)}\n${describeTasks(listTasks())}`);
+      continue;
+    }
+    if (input === "/heartbeat") {
+      if (!proactivity) {
+        console.log("Proactivity is off in this phase (it starts in Phase 5).");
+        continue;
+      }
+      const checks = heartbeatChecks(run);
+      if (checks.length === 0) {
+        console.log(`HEARTBEAT.md has no checks yet. Add bullet points to ${path.relative(ROOT, run.paths.heartbeat)} (see the examples in it).`);
+      } else {
+        await doWake({ kind: "heartbeat", checks }, true);
+        console.log();
+      }
+      continue;
+    }
     if (input === "/history") {
       console.log(`${history.length} messages in this conversation.`);
       continue;
     }
 
     const turnStart = history.length;
-    history.push({ role: "user", content: input });
+    // Phase 5: anything the bot sent on its own since your last message rides along in front of it.
+    const { message: userMsg, restore } = userMessage(input);
+    history.push(userMsg);
     process.stdout.write("bot › ");
 
     inTurn = true;
@@ -199,7 +284,10 @@ ${dreaming ? `Dreaming: ${dreamSummary(run, nightly?.next())}\n` : ""}The files 
       // If the turn failed before the bot replied at all, drop the unanswered
       // message so you can just retype it. (Removing the last message is safe;
       // editing earlier ones is not.)
-      if (history.at(-1)?.role === "user" && history.at(-1)?.content === input) history.pop();
+      if (history.at(-1) === userMsg) {
+        history.pop();
+        restore();
+      }
     } finally {
       inTurn = false;
     }
