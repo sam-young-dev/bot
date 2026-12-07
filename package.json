@@ -6,6 +6,7 @@
     "start": "tsx src/main.ts",
     "phase1": "tsx src/main.ts --phase 1",
     "phase2": "tsx src/main.ts --phase 2",
+    "phase3": "tsx src/main.ts --phase 3",
     "typecheck": "tsc --noEmit",
     "test:tools": "tsx scripts/test-tools.ts",
     "test:phases": "tsx scripts/test-phases.ts",

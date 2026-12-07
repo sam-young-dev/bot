@@ -2,12 +2,13 @@
 
 A personal bot built one layer at a time. See [PLAN.md](PLAN.md) for the roadmap.
 
-**Current: Phase 2.** Every earlier phase still runs, so you can send two phases the same prompt and see what each layer adds.
+**Current: Phase 3.** Every earlier phase still runs, so you can send two phases the same prompt and see what each layer adds.
 
 | Phase | Run it | Adds |
 |---|---|---|
 | 1 | `npm run phase1` | A terminal chat with a hand-written agent loop and four tools: `get_time`, `list_files`, `read_file` and `write_file` |
-| 2 | `npm run phase2` (or `npm start`) | `bash` in a sandbox container, Anthropic's server-side `web_search` and `web_fetch`, and Gmail and Google Calendar through Composio (read-only, plus sending email after you approve each one) |
+| 2 | `npm run phase2` | `bash` in a sandbox container, Anthropic's server-side `web_search` and `web_fetch`, and Gmail and Google Calendar through Composio (read-only, plus sending email after you approve each one) |
+| 3 | `npm run phase3` (or `npm start`) | Memory: `SOUL.md`, `IDENTITY.md`, `USER.md` and `MEMORY.md` in the system prompt, a daily log of every exchange, and the `memory_search`, `remember` and `update_user_profile` tools |
 
 ## Setup
 
@@ -40,7 +41,28 @@ Phase 2 (also try these in Phase 1 to compare):
 - `find this week's Nashville weather and save a summary to weather.md`. Phase 1 says it can't look it up; Phase 2 shows `web_search` calls.
 - `use bash to count the words in weather.md, and tell me what OS you're on`. It should say Debian Linux in a container, not Windows.
 
+Phase 3 (also try these in Phase 2 to compare):
+- `my coffee order is an oat milk flat white`, then quit, start `npm run phase3` again and ask `what's my coffee order?`. Phase 3 saved it with `update_user_profile` and knows it after the restart; Phase 2 has forgotten.
+- `what did we talk about earlier about coffee?` makes it search the daily notes with `memory_search`.
+- Compare the `(N cached)` token counts: from the second model call on, Phase 3's tools, prompt and memory files are read from the cache.
+
 Each step of the loop is printed as it runs: thinking (dim), tool calls (`→`), results (`←`), and token counts at the end of each turn. Server tools are marked `(server)`: Anthropic runs those during the model call, so their results arrive with the reply. Web search may also show `code_execution (server)` calls, which the API uses to filter search results before the model reads them. Token usage for every call is logged to `runs/phase-N/logs/usage.jsonl`, with the phase on each line.
+
+## Memory (Phase 3)
+
+Phase 3 keeps its memory in `runs/phase-3/memory/`. The first run copies the files in `memory-templates/`; edit `SOUL.md` there (or in the run folder) to give the bot its personality.
+
+| File | What it is | Changed by |
+|---|---|---|
+| `SOUL.md` | Personality | You |
+| `IDENTITY.md` | The bot's name and what it is | You |
+| `USER.md` | Your preferences and details | `update_user_profile` (adds a line, or replaces one) |
+| `MEMORY.md` | Long-term facts | `remember` (adds a dated line; exact duplicates are skipped) |
+| `daily/YYYY-MM-DD.md` | Every exchange: what you said, the reply, the tools used | Written after each turn. Not loaded into the prompt; `memory_search` searches it by keyword |
+
+The four core files are read when a conversation starts and sent as a second system block with a cache breakpoint after it. They aren't re-read mid-conversation, so the prompt cache holds; facts saved during a conversation appear in the prompt after a restart or `/reset`. `/memory` shows the folder and how many facts it holds.
+
+The memory folder is outside the workspace, so `read_file`, `write_file` and `bash` can't reach it: memory changes only through the memory tools (or by you editing the files).
 
 ## Gmail and Calendar (Phase 2)
 
@@ -84,7 +106,10 @@ The container gets only the workspace folder (at `/workspace`), 1 GB of memory, 
 |---|---|
 | `src/phases.ts` | **The only place that knows phase numbers:** which features each phase turns on, and the per-phase state folders |
 | `src/loop.ts` | The agent loop: call the model, run the tools it asks for, repeat until it's done |
-| `src/context.ts` | Builds the system prompt from the features that are on |
+| `src/context.ts` | Builds the system prompt from the features that are on (and, from Phase 3, adds the memory files as a cached block) |
+| `src/memory/store.ts` | Phase 3: the memory files, the daily notes, and keyword search |
+| `src/tools/memory.ts` | Phase 3: `memory_search`, `remember` and `update_user_profile` |
+| `memory-templates/` | Phase 3: the starting `SOUL.md`, `IDENTITY.md`, `USER.md` and `MEMORY.md` |
 | `src/tools/` | Tool definitions (Zod schema + `run` + the `feature` that turns them on) and the registry that sends them to the API |
 | `src/tools/bash.ts` | Phase 2: the container sandbox for `bash` |
 | `src/integrations/composio.ts` | Phase 2: the Gmail/Calendar tool list (read-only plus the confirmed send), loading the tools, and running them |

@@ -9,7 +9,7 @@ import path from "node:path";
  */
 
 /** The newest phase that's been built. `npm start` runs this one. */
-export const LATEST_PHASE = 2;
+export const LATEST_PHASE = 3;
 
 /** Project root (where you run `npm start`). */
 export const ROOT = process.cwd();
@@ -52,6 +52,7 @@ PHASES[1] = {
   permissions: false,
 };
 PHASES[2] = { ...PHASES[1], bash: true, web: true, apis: true, sendEmail: true };
+PHASES[3] = { ...PHASES[2], memory: true };
 
 export function featuresFor(phase: number): Features {
   const features = PHASES[phase];
@@ -83,6 +84,10 @@ export interface RunPaths {
   logs: string;
   /** Token usage, one JSON line per model call. */
   usageLog: string;
+  /** Phase 3: SOUL/IDENTITY/USER/MEMORY.md. Outside the workspace, so only the memory tools reach it. */
+  memory: string;
+  /** Phase 3: one raw log per day, memory/daily/YYYY-MM-DD.md. */
+  daily: string;
 }
 
 /** Everything about the bot that's fixed when it starts. */
@@ -96,11 +101,14 @@ export interface Run {
 
 export function pathsFor(stateDir: string): RunPaths {
   const logs = path.join(stateDir, "logs");
+  const memory = path.join(stateDir, "memory");
   return {
     state: stateDir,
     workspace: path.join(stateDir, "workspace"),
     logs,
     usageLog: path.join(logs, "usage.jsonl"),
+    memory,
+    daily: path.join(memory, "daily"),
   };
 }
 

@@ -1,7 +1,8 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { EFFORT, MAX_STEPS, MODEL } from "./config.js";
 import { logUsage, Printer } from "./log.js";
-import { buildSystemPrompt } from "./context.js";
+import { buildSystem } from "./context.js";
+import { memorySnapshot } from "./memory/store.js";
 import { getRun } from "./phases.js";
 import { apiTools, connectedApps, runTool } from "./tools/registry.js";
 
@@ -31,7 +32,8 @@ export interface TurnStats {
  */
 export async function runTurn(client: Anthropic, history: History, printer: Printer): Promise<TurnStats> {
   const { features } = getRun();
-  const system = buildSystemPrompt(features, connectedApps());
+  // Phase 3: the memory files as loaded when the conversation started (stable, so the cache holds).
+  const system = buildSystem(features, connectedApps(), features.memory ? memorySnapshot() : undefined);
   const tools = apiTools(features);
   const stats: TurnStats = { steps: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, webSearches: 0, webFetches: 0 };
   let retries = 0;

@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { buildSystemPrompt } from "../src/context.js";
+import { buildSystem, buildSystemPrompt } from "../src/context.js";
 import { createRun, describeFeatures, featuresFor, LATEST_PHASE, RUNS_DIR, setRun } from "../src/phases.js";
 import { confirmAndSend, executeTool, READ_ONLY_TOOLS, SEND_EMAIL_FIELDS } from "../src/integrations/composio.js";
 import { runTool, setExternalTools, toolNames } from "../src/tools/registry.js";
@@ -16,6 +16,11 @@ import { runTool, setExternalTools, toolNames } from "../src/tools/registry.js";
 const EXPECTED_TOOLS: Record<number, string[]> = {
   1: ["get_time", "list_files", "read_file", "write_file"],
   2: ["get_time", "list_files", "read_file", "write_file", "bash", "web_search", "web_fetch"],
+  3: [
+    "get_time", "list_files", "read_file", "write_file", "bash",
+    "memory_search", "remember", "update_user_profile",
+    "web_search", "web_fetch",
+  ],
 };
 
 /** Phase 1's prompt exactly as it was when Phase 1 was tagged. It must not change. */
@@ -77,6 +82,24 @@ async function main() {
   assert.doesNotMatch(p2noSend, /GMAIL_SEND_EMAIL/);
   // Connected apps never leak into Phase 1's prompt.
   assert.equal(buildSystemPrompt(p1, ["Gmail"]), PHASE_1_PROMPT);
+
+  // Phase 3 adds memory, and nothing else.
+  const p3 = featuresFor(3);
+  assert.deepEqual({ ...p3, memory: false }, p2);
+  const p3prompt = buildSystemPrompt(p3);
+  assert.doesNotMatch(p3prompt, /remember things between restarts/);
+  assert.match(p3prompt, /Follow SOUL.md/);
+  // Earlier phases send the prompt as a plain string, unchanged, even if given memory text.
+  assert.equal(buildSystem(p1, [], "MEMORY"), PHASE_1_PROMPT);
+  assert.equal(buildSystem(p2, [], "MEMORY"), buildSystemPrompt(p2));
+  // Phase 3 sends the prompt, then the memory files with a cache breakpoint after them.
+  const p3system = buildSystem(p3, [], "MEMORY TEXT");
+  assert.ok(Array.isArray(p3system));
+  assert.deepEqual(p3system, [
+    { type: "text", text: p3prompt },
+    { type: "text", text: "MEMORY TEXT", cache_control: { type: "ephemeral" } },
+  ]);
+  assert.equal(createRun(3).paths.memory, path.join(RUNS_DIR, "phase-3", "memory"));
 
   // The Composio allowlist only names read-only tools.
   const WRITE_WORDS = /SEND|CREATE|DRAFT_|DELETE|UPDATE|PATCH|MODIFY|INSERT|CLEAR|MOVE|TRASH|ADD_|REMOVE|WATCH|STOP|IMPORT|BATCH|REPLY|FORWARD|QUICK_ADD/;

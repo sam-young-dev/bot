@@ -12,6 +12,7 @@ import { createRun, describeFeatures, LATEST_PHASE, ROOT, type Run, setRun } fro
 import { stopSandbox } from "./tools/bash.js";
 import { loadGoogleTools, TOOLKIT_LABELS } from "./integrations/composio.js";
 import { setExternalTools, toolNames } from "./tools/registry.js";
+import { appendDaily, initMemory, loadMemory, memorySummary } from "./memory/store.js";
 
 const USAGE = `Usage: npm run phaseN [-- options]   (or: tsx src/main.ts [options])
   --phase N       which phase to run (default: BOT_PHASE, else ${LATEST_PHASE})
@@ -22,6 +23,7 @@ const HELP = `Commands:
   /reset     start a new conversation
   /history   show how many messages are in the conversation
   /features  show which layers are on in this phase, and the tools
+  /memory    show memory folder stats (Phase 3+)
   /help      show this list
   /exit      quit (or press Ctrl+C)`;
 
@@ -112,9 +114,16 @@ async function main() {
     apiNotes = google.notes;
   }
 
+  // Phase 3: copy in the memory templates the first time, then load the files.
+  if (run.features.memory) {
+    initMemory(run);
+    loadMemory();
+  }
+
   console.log(`Bot (phase ${run.phase}) · ${MODEL} · effort ${EFFORT}`);
   console.log(featureSummary(run));
   for (const note of apiNotes) console.log(note);
+  if (run.features.memory) console.log(`Memory: ${path.relative(ROOT, run.paths.memory)} · ${memorySummary(run)}`);
   console.log(`State: ${path.relative(ROOT, run.paths.state)}${run.stateName !== `phase-${run.phase}` ? " (borrowed)" : ""}`);
   console.log(`Type a message, or /help.\n`);
 
@@ -135,6 +144,8 @@ async function main() {
     }
     if (input === "/reset") {
       history = [];
+      // A new conversation picks up what was saved during the last one.
+      if (run.features.memory) loadMemory();
       console.log("Started a new conversation.");
       continue;
     }
@@ -143,11 +154,21 @@ async function main() {
 ${featureSummary(run)}`);
       continue;
     }
+    if (input === "/memory") {
+      console.log(
+        run.features.memory
+          ? `${path.relative(ROOT, run.paths.memory)} · ${memorySummary(run)}
+The files were loaded when this conversation started; /reset reloads them.`
+          : "Memory is off in this phase.",
+      );
+      continue;
+    }
     if (input === "/history") {
       console.log(`${history.length} messages in this conversation.`);
       continue;
     }
 
+    const turnStart = history.length;
     history.push({ role: "user", content: input });
     process.stdout.write("bot › ");
 
@@ -157,6 +178,12 @@ ${featureSummary(run)}`);
       printer.info(
         `[${stats.steps} step(s) · ${stats.inputTokens} in (${stats.cacheReadTokens} cached) · ${stats.outputTokens} out${web}]`,
       );
+      // Phase 3: log the exchange to today's daily note.
+      if (run.features.memory) {
+        await appendDaily(input, history.slice(turnStart + 1)).catch((err) =>
+          printer.error(`Couldn't write the daily note: ${err instanceof Error ? err.message : err}`),
+        );
+      }
     } catch (err) {
       printer.error(describeError(err));
       // If the turn failed before the bot replied at all, drop the unanswered

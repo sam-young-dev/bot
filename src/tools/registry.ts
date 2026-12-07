@@ -3,6 +3,7 @@ import { z } from "zod";
 import { WEB_MAX_USES } from "../config.js";
 import { type Features, getRun } from "../phases.js";
 import { bash } from "./bash.js";
+import { memorySearch, remember, updateUserProfile } from "./memory.js";
 import { getTime } from "./time.js";
 import type { BotTool, JsonTool } from "./types.js";
 import { listFiles, readFile, writeFile } from "./workspace.js";
@@ -12,7 +13,7 @@ import { listFiles, readFile, writeFile } from "./workspace.js";
  * `feature`; the registry only offers a tool when its feature is on.
  * Keep the order fixed: the tool list is part of the cached prompt prefix.
  */
-export const TOOLS: BotTool<any>[] = [getTime, listFiles, readFile, writeFile, bash];
+export const TOOLS: BotTool<any>[] = [getTime, listFiles, readFile, writeFile, bash, memorySearch, remember, updateUserProfile];
 
 /**
  * Tools loaded at startup from an outside service (Phase 2: Composio's
