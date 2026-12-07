@@ -4,8 +4,13 @@
   "description": "Personal always-on bot, built layer by layer",
   "scripts": {
     "start": "tsx src/main.ts",
+    "phase1": "tsx src/main.ts --phase 1",
+    "phase2": "tsx src/main.ts --phase 2",
     "typecheck": "tsc --noEmit",
-    "test:tools": "tsx scripts/test-tools.ts"
+    "test:tools": "tsx scripts/test-tools.ts",
+    "test:phases": "tsx scripts/test-phases.ts",
+    "test": "npm run typecheck && npm run test:phases && npm run test:tools",
+    "connect": "tsx scripts/connect-google.ts"
   },
   "keywords": [],
   "author": "",
@@ -13,6 +18,7 @@
   "type": "module",
   "dependencies": {
     "@anthropic-ai/sdk": "^1.17.0",
+    "@composio/core": "^0.33.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {

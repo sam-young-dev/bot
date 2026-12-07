@@ -1,23 +1,45 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import { WORKSPACE } from "../config.js";
+import { getRun } from "../phases.js";
 import { defineTool } from "./types.js";
 
 const MAX_READ_BYTES = 100_000;
 const MAX_LIST_ENTRIES = 200;
 
+function isInside(root: string, target: string): boolean {
+  const rel = path.relative(root, target);
+  return !(rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel));
+}
+
 /**
  * Turns a path from the model into an absolute path inside the workspace,
  * or throws. The model's output is untrusted: "../", absolute paths and other
- * drives must all be rejected. (This check is lexical; it doesn't follow
- * symlinks, so don't create symlinks inside workspace/.)
+ * drives must all be rejected.
+ *
+ * Symlinks are resolved too. From Phase 2 the bash tool can write into the
+ * workspace from inside the container, so a link like `x -> ../../../.env`
+ * must not let read_file reach files on the host.
  */
-export function resolveInWorkspace(p: string): string {
-  const target = path.resolve(WORKSPACE, p);
-  const rel = path.relative(WORKSPACE, target);
-  if (rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) {
-    throw new Error(`"${p}" is outside the workspace folder. Use a path relative to the workspace.`);
+export async function resolveInWorkspace(p: string): Promise<string> {
+  const workspace = getRun().paths.workspace;
+  const target = path.resolve(workspace, p);
+  const outside = new Error(`"${p}" is outside the workspace folder. Use a path relative to the workspace.`);
+  if (!isInside(workspace, target)) throw outside;
+
+  // Find the deepest part of the path that exists and check where it really points.
+  const realRoot = await fs.realpath(workspace);
+  let existing = target;
+  while (true) {
+    try {
+      const real = await fs.realpath(existing);
+      if (!isInside(realRoot, real)) throw outside;
+      break;
+    } catch (err) {
+      if (err === outside) throw err;
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT" || existing === workspace) throw err;
+      existing = path.dirname(existing);
+    }
   }
   return target;
 }
@@ -29,12 +51,12 @@ export const listFiles = defineTool({
     folder: z.string().optional().describe('Folder inside the workspace to list. Defaults to the root ("").'),
   }),
   run: async ({ folder }) => {
-    const base = resolveInWorkspace(folder ?? "");
+    const base = await resolveInWorkspace(folder ?? "");
     const entries = await fs.readdir(base, { recursive: true, withFileTypes: true });
     const lines = entries
       .filter((e) => e.name !== ".gitkeep")
       .map((e) => {
-        const rel = path.relative(WORKSPACE, path.join(e.parentPath, e.name)).split(path.sep).join("/");
+        const rel = path.relative(getRun().paths.workspace, path.join(e.parentPath, e.name)).split(path.sep).join("/");
         return e.isDirectory() ? `${rel}/` : rel;
       })
       .sort();
@@ -51,7 +73,7 @@ export const readFile = defineTool({
     path: z.string().describe("File path relative to the workspace root, e.g. notes/todo.md"),
   }),
   run: async ({ path: p }) => {
-    const target = resolveInWorkspace(p);
+    const target = await resolveInWorkspace(p);
     const stat = await fs.stat(target);
     if (stat.size > MAX_READ_BYTES) {
       throw new Error(`File is ${stat.size} bytes; the limit is ${MAX_READ_BYTES}.`);
@@ -70,7 +92,7 @@ export const writeFile = defineTool({
     contents: z.string().describe("The complete file contents"),
   }),
   run: async ({ path: p, contents }) => {
-    const target = resolveInWorkspace(p);
+    const target = await resolveInWorkspace(p);
     await fs.mkdir(path.dirname(target), { recursive: true });
     await fs.writeFile(target, contents, "utf8");
     return `Wrote ${Buffer.byteLength(contents)} bytes to ${p}`;

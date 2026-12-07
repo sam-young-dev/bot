@@ -2,7 +2,12 @@
 
 A personal bot built one layer at a time. See [PLAN.md](PLAN.md) for the roadmap.
 
-**Current: Phase 1.** A terminal chat with a hand-written agent loop and four tools: `get_time`, `list_files`, `read_file` and `write_file`. The file tools are limited to `workspace/`.
+**Current: Phase 2.** Every earlier phase still runs, so you can send two phases the same prompt and see what each layer adds.
+
+| Phase | Run it | Adds |
+|---|---|---|
+| 1 | `npm run phase1` | A terminal chat with a hand-written agent loop and four tools: `get_time`, `list_files`, `read_file` and `write_file` |
+| 2 | `npm run phase2` (or `npm start`) | `bash` in a sandbox container, Anthropic's server-side `web_search` and `web_fetch`, and Gmail and Google Calendar through Composio (read-only, plus sending email after you approve each one) |
 
 ## Setup
 
@@ -10,27 +15,87 @@ A personal bot built one layer at a time. See [PLAN.md](PLAN.md) for the roadmap
    - Run `ant auth login`. Get `ant` from https://github.com/anthropics/anthropic-cli/releases (Windows zip), or install it with `go install github.com/anthropics/anthropic-cli/v2/cmd/ant@latest`.
    - Copy `.env.example` to `.env` and paste in a key from https://platform.claude.com/settings/keys.
 2. Run `npm install`. This is already done in this folder.
-3. Run `npm start`.
+3. For Phase 2's `bash` tool: have Docker or Podman running (on this machine Podman is installed, so run `podman machine start` if it's stopped). The first `bash` call pulls the `python:3.13-slim` image, which takes a minute. Without a container runtime the tool returns an error. It never runs commands on your computer.
+4. Optional, for Gmail and Calendar in Phase 2: see [Gmail and Calendar](#gmail-and-calendar-phase-2) below.
+5. Run `npm run phase1` or `npm run phase2`.
+
+## Options
+
+```
+npm run phase2 -- --fresh            # wipe runs/phase-2/ and start over
+npm run phase2 -- --state phase-1    # run Phase 2 on Phase 1's files (writes to them)
+```
+
+Each phase keeps its own state (the `workspace/` folder its file tools and bash can see, plus `logs/usage.jsonl`) in `runs/phase-N/`, so phases don't see each other's files.
+
+In the chat: `/features` lists the layers and tools that are on, and `/reset`, `/history`, `/help` and `/exit` work as before.
 
 ## Things to try
 
-- `what time is it?`
+Phase 1:
 - `make a file called notes.txt listing 3 ideas, then read it back to me`
 - `read ../package.json` (it should refuse: that's outside the workspace)
 
-Each step of the loop is printed as it runs: thinking (dim), tool calls (`→`), results (`←`), and token counts at the end of each turn. Token usage for every call is also logged to `logs/usage.jsonl`.
+Phase 2 (also try these in Phase 1 to compare):
+- `find this week's Nashville weather and save a summary to weather.md`. Phase 1 says it can't look it up; Phase 2 shows `web_search` calls.
+- `use bash to count the words in weather.md, and tell me what OS you're on`. It should say Debian Linux in a container, not Windows.
+
+Each step of the loop is printed as it runs: thinking (dim), tool calls (`→`), results (`←`), and token counts at the end of each turn. Server tools are marked `(server)`: Anthropic runs those during the model call, so their results arrive with the reply. Web search may also show `code_execution (server)` calls, which the API uses to filter search results before the model reads them. Token usage for every call is logged to `runs/phase-N/logs/usage.jsonl`, with the phase on each line.
+
+## Gmail and Calendar (Phase 2)
+
+Phase 2 can read your Gmail and Google Calendar, and send email from your Gmail, through [Composio](https://composio.dev), which handles the Google sign-in and runs the API calls.
+
+1. Sign up at https://composio.dev and copy your API key from https://dashboard.composio.dev/~/project/settings/api-keys.
+2. In `.env`, set `COMPOSIO_API_KEY=` to that key. `BOT_GOOGLE_ACCOUNT` is the Google account you mean to connect.
+3. Run `npm run connect`. A browser window opens for Gmail, then one for Calendar; sign in with that account each time. Afterwards the script checks which account it got and removes the connection if it's the wrong one.
+4. Start `npm run phase2`. The banner shows `Gmail/Calendar: Gmail + Google Calendar ... read-only plus sending email (you approve each one), 12 tools.`
+
+`npm run connect -- --status` shows what's connected; `npm run connect -- --disconnect` removes the connections. To also revoke access on Google's side, go to https://myaccount.google.com/connections.
+
+**The limits are enforced by the bot, not by Google.** Composio's Google app asks for full Gmail and Calendar access, and Google's consent page will say so. Composio could do anything that access allows, but this bot can't. The model is only ever shown the 11 tools in `READ_ONLY_TOOLS` in `src/integrations/composio.ts` (searching and reading mail, threads and labels, and listing and reading calendars, events and free/busy), plus `GMAIL_SEND_EMAIL`. The executor refuses any tool not on that list, and at startup the bot drops any read-only tool that Composio tags as creating, updating or deleting. Drafting, deleting and creating events arrive with Phase 7's `ask` tier.
+
+**Sending email asks you first.** Phase 2 has no permission tiers yet, so `GMAIL_SEND_EMAIL` brings its own check: before anything goes out, the terminal shows the recipients, subject and body and asks `Send this email? [y/N]`. Only `y` or `yes` sends it. Attachments aren't supported (the field is removed, so the model can't make Composio upload files). This guards against an email or web page tricking the bot into sending mail, as long as you read what you approve. To turn sending off, set `sendEmail: false` for Phase 2 in `src/phases.ts`.
+
+For limits enforced by Google too, you'd register your own Google OAuth app with the `gmail.readonly`, `gmail.send` and `calendar.readonly` scopes and give Composio its credentials as a custom auth config. Put that config's id in `.env` as `COMPOSIO_AUTH_CONFIG_GMAIL` / `COMPOSIO_AUTH_CONFIG_GOOGLECALENDAR`, run `npm run connect -- --disconnect`, then `npm run connect` again.
+
+Try:
+- `what are my 5 most recent unread emails about?`
+- `what's on my calendar this week?`
+- `email me a summary of my calendar this week` (it shows you the email and waits for y/N)
+- `send an email to myself saying hi` (it should say it can't)
+
+Phase 1 never sees these tools, and Phase 2 without a key or a connection runs exactly as before.
+
+## Sandbox settings (optional, in `.env`)
+
+| Variable | Default | What it does |
+|---|---|---|
+| `BOT_CONTAINER_RUNTIME` | `docker`, then `podman` | Which runtime to use |
+| `BOT_SANDBOX_IMAGE` | `python:3.13-slim` | Container image for bash |
+| `BOT_SANDBOX_NETWORK` | (network on) | Set to `none` to cut the container off from the network |
+| `BOT_PHASE` | newest | Phase to run when `--phase` isn't given |
+
+The container gets only the workspace folder (at `/workspace`), 1 GB of memory, 1 CPU, no extra privileges, and a time limit on each command. It is removed when the bot exits.
 
 ## Files
 
 | File | What it does |
 |---|---|
+| `src/phases.ts` | **The only place that knows phase numbers:** which features each phase turns on, and the per-phase state folders |
 | `src/loop.ts` | The agent loop: call the model, run the tools it asks for, repeat until it's done |
-| `src/tools/` | Tool definitions (Zod schema + `run`) and the registry that sends them to the API |
-| `src/prompt.ts` | System prompt. Phase 3 replaces it with the memory files |
-| `src/config.ts` | Model, effort, step cap, paths |
-| `src/main.ts` | The terminal chat (`/reset`, `/history`, `/exit`) |
-| `scripts/test-tools.ts` | Offline tool checks (`npm run test:tools`). These make no API calls |
+| `src/context.ts` | Builds the system prompt from the features that are on |
+| `src/tools/` | Tool definitions (Zod schema + `run` + the `feature` that turns them on) and the registry that sends them to the API |
+| `src/tools/bash.ts` | Phase 2: the container sandbox for `bash` |
+| `src/integrations/composio.ts` | Phase 2: the Gmail/Calendar tool list (read-only plus the confirmed send), loading the tools, and running them |
+| `scripts/connect-google.ts` | `npm run connect`: links your Google account through Composio |
+| `src/config.ts` | Model, effort, step cap, sandbox settings |
+| `src/main.ts` | The terminal chat and the `--phase` / `--state` / `--fresh` options |
+| `scripts/test-phases.ts` | Offline checks of each phase's features, tools and prompt (`npm run test:phases`) |
+| `scripts/test-tools.ts` | Offline tool checks, including a real container if one is available (`npm run test:tools`). These make no API calls |
+
+`npm test` runs the typecheck and both test scripts.
 
 ## Adding a tool
 
-Create a file in `src/tools/` with `defineTool({ name, description, input: z.object({...}), run })`, then add it to `TOOLS` in `src/tools/registry.ts`.
+Create a file in `src/tools/` with `defineTool({ name, description, feature, input: z.object({...}), run })`, then add it to `TOOLS` in `src/tools/registry.ts`. `feature` is the switch in `src/phases.ts` that turns it on. Leave it out only for tools every phase has. Then add the tool to the phase's row in `EXPECTED_TOOLS` in `scripts/test-phases.ts`.

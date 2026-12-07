@@ -26,7 +26,7 @@ One codebase, with the phase picked when the bot starts. Each phase is the previ
 **One place decides what's on: `src/phases.ts`**
 - It exports `PHASE` (from `--phase`, or the `BOT_PHASE` env var) and a `features` object such as `{ bash: true, web: true, memory: true, dreaming: false, heartbeat: false, channels: ["cli"], permissions: false }`.
 - The rest of the code reads `features`. It never compares phase numbers itself, so you can find out what a phase does by reading one file.
-- Each tool declares the phase it arrives in (`since: 2`), and the registry only sends tools whose `since` is at or below the current phase.
+- Each tool declares the feature switch that turns it on (`feature: "bash"`), and the registry only sends tools whose feature is on. (This keeps phase numbers out of the tools too.)
 - The system prompt is built from what's on. A Phase 1 bot is told it can't browse or remember, and a Phase 3 bot gets the memory files. (Each phase's prompt is stable, so the prompt cache still works within a phase.)
 
 **Each phase keeps its own state in `runs/phase-N/`**
@@ -53,7 +53,7 @@ bot/
     phases.ts        # PHASE + the features each phase turns on (the only place that knows phase numbers)
     loop.ts          # agent loop: call model → run tools → repeat until end_turn
     context.ts       # builds the system prompt from the enabled features and memory files
-    tools/           # one file per tool (each with `since` and, from Phase 7, a tier) + the registry
+    tools/           # one file per tool (each with a `feature` and, from Phase 7, a tier) + the registry
     memory/          # read/write/search memory files
     channels/        # cli.ts, telegram.ts, ... share one interface: onMessage / send
     scheduler.ts     # heartbeat, reminders, nightly dream
@@ -90,6 +90,7 @@ Each phase lists what it adds and a **Compare** note: a prompt to send to this p
 2. **Web:** Anthropic's server-side `web_search` / `web_fetch` tools. There's nothing to host, which covers most of what you'd want a browser for.
 3. **Browser (optional):** Playwright locally, or Browserbase. Add it only once you hit a site that needs clicking.
 4. **APIs:** connect Gmail, Calendar and others through **Composio** (search tool + execute tool, with auth handled for you; free tier) or through MCP servers. Start with read-only scopes.
+5. **Send email:** `GMAIL_SEND_EMAIL` (feature `sendEmail`). Phase 2 has no permission tiers, so the tool asks for y/N in the terminal before every send, and attachments are stripped. This is a one-tool preview of Phase 7's `ask` tier.
 - **Test:** "find this week's Nashville weather and save a summary to workspace/weather.md."
 - **Compare:** in Phase 1 it says it can't look the weather up; in Phase 2 you watch `web_search` calls in the log.
 
@@ -136,7 +137,7 @@ Each phase lists what it adds and a **Compare** note: a prompt to send to this p
 
 Phases 1–6 have no permission tiers, so they're safe only because of what they're given:
 - Bash always runs in the Docker container, in every phase.
-- API connections in Phases 2–6 use **read-only scopes**. Write or send scopes (sending email, creating events) arrive with Phase 7 and are only registered in Phase 7.
+- API connections in Phases 2–6 are **read-only**, with one exception: sending email, which from Phase 2 on always shows you the email and waits for your y/N in the terminal. Other write tools (drafts, deletes, creating events) arrive with Phase 7 and are only registered in Phase 7.
 - `send_message` in Phases 5–6 can only message you.
 
 ## Running phases side by side

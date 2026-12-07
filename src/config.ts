@@ -1,5 +1,3 @@
-import path from "node:path";
-
 /** Which Claude model runs the bot. */
 export const MODEL = "claude-opus-5-5";
 
@@ -12,11 +10,32 @@ export const EFFORT: "low" | "medium" | "high" | "xhigh" | "max" = "low";
 /** Safety cap: the most model calls one user message can trigger. */
 export const MAX_STEPS = 20;
 
-/** Project root (where you run `npm start`). */
-export const ROOT = process.cwd();
+// Paths (workspace, logs) are per phase now: see `RunPaths` in src/phases.ts.
 
-/** The only folder the bot's file tools can touch. */
-export const WORKSPACE = path.resolve(ROOT, "workspace");
+/** Phase 2 sandbox: the container image the bash tool runs in. */
+export const SANDBOX_IMAGE = process.env.BOT_SANDBOX_IMAGE ?? "python:3.13-slim";
 
-/** Where token usage is logged, one JSON line per model call. */
-export const USAGE_LOG = path.resolve(ROOT, "logs", "usage.jsonl");
+/**
+ * Phase 2 sandbox: "docker" or "podman". Unset means use whichever is found
+ * first. The bash tool refuses to run if neither works; it never falls back
+ * to running commands on your computer.
+ */
+export const CONTAINER_RUNTIME = process.env.BOT_CONTAINER_RUNTIME;
+
+/** Phase 2 sandbox: set to "none" to cut the container off from the network. */
+export const SANDBOX_NETWORK = process.env.BOT_SANDBOX_NETWORK;
+
+/**
+ * Phase 2 APIs: the id Composio files your connected accounts under. Any
+ * stable string works; it isn't your email, so nothing personal is sent.
+ */
+export const COMPOSIO_USER_ID = process.env.COMPOSIO_USER_ID ?? "bot-owner";
+
+/**
+ * Phase 2 APIs: the Google account you mean to connect. Only used locally,
+ * to check that `npm run connect` linked the right account.
+ */
+export const GOOGLE_ACCOUNT = process.env.BOT_GOOGLE_ACCOUNT;
+
+/** Phase 2 web tools: the most searches and fetches per model call. */
+export const WEB_MAX_USES = 5;

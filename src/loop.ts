@@ -1,8 +1,9 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { EFFORT, MAX_STEPS, MODEL } from "./config.js";
 import { logUsage, Printer } from "./log.js";
-import { SYSTEM_PROMPT } from "./prompt.js";
-import { apiTools, runTool } from "./tools/registry.js";
+import { buildSystemPrompt } from "./context.js";
+import { getRun } from "./phases.js";
+import { apiTools, connectedApps, runTool } from "./tools/registry.js";
 
 export type History = Anthropic.Beta.BetaMessageParam[];
 
@@ -11,6 +12,9 @@ export interface TurnStats {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
+  /** Server-side tool use (Phase 2 web tools). */
+  webSearches: number;
+  webFetches: number;
 }
 
 /**
@@ -26,8 +30,10 @@ export interface TurnStats {
  * reorder past messages.
  */
 export async function runTurn(client: Anthropic, history: History, printer: Printer): Promise<TurnStats> {
-  const tools = apiTools();
-  const stats: TurnStats = { steps: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 };
+  const { features } = getRun();
+  const system = buildSystemPrompt(features, connectedApps());
+  const tools = apiTools(features);
+  const stats: TurnStats = { steps: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, webSearches: 0, webFetches: 0 };
   let retries = 0;
 
   while (stats.steps < MAX_STEPS) {
@@ -37,7 +43,7 @@ export async function runTurn(client: Anthropic, history: History, printer: Prin
     const stream = client.beta.messages.stream({
       model: MODEL,
       max_tokens: 64000,
-      system: SYSTEM_PROMPT,
+      system,
       tools,
       messages: history,
       thinking: { type: "adaptive", display: "summarized" },
@@ -71,10 +77,25 @@ export async function runTurn(client: Anthropic, history: History, printer: Prin
     stats.inputTokens += message.usage.input_tokens;
     stats.outputTokens += message.usage.output_tokens;
     stats.cacheReadTokens += message.usage.cache_read_input_tokens ?? 0;
+    stats.webSearches += message.usage.server_tool_use?.web_search_requests ?? 0;
+    stats.webFetches += message.usage.server_tool_use?.web_fetch_requests ?? 0;
 
     for (const block of message.content) {
       if (block.type === "fallback") {
         printer.info(`(${block.from.model} declined; ${block.to.model} took over)`);
+      }
+      // Server tools (web_search, web_fetch) already ran on Anthropic's side
+      // during this call. Show them so you can watch them in the log too.
+      if (block.type === "server_tool_use") printer.toolCall(`${block.name} (server)`, block.input);
+      if (block.type === "web_search_tool_result") {
+        const c = block.content;
+        if (Array.isArray(c)) printer.toolResult("web_search", c.map((r) => r.url).join(" "), false);
+        else printer.toolResult("web_search", c.error_code, true);
+      }
+      if (block.type === "web_fetch_tool_result") {
+        const c = block.content;
+        if (c.type === "web_fetch_result") printer.toolResult("web_fetch", c.url, false);
+        else printer.toolResult("web_fetch", c.error_code, true);
       }
     }
 

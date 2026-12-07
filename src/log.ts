@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
-import { USAGE_LOG } from "./config.js";
+import { getRun } from "./phases.js";
 
 const dim = (s: string) => `\x1b[2m${s}\x1b[0m`;
 const cyan = (s: string) => `\x1b[36m${s}\x1b[0m`;
@@ -68,14 +68,18 @@ function preview(s: string, max: number): string {
   return flat.length > max ? flat.slice(0, max) + "…" : flat;
 }
 
-/** Appends one model call's token usage to logs/usage.jsonl. */
+/** Appends one model call's token usage to runs/<state>/logs/usage.jsonl. */
 export function logUsage(message: Anthropic.Beta.BetaMessage) {
-  fs.mkdirSync(path.dirname(USAGE_LOG), { recursive: true });
+  const run = getRun();
+  const usageLog = run.paths.usageLog;
+  fs.mkdirSync(path.dirname(usageLog), { recursive: true });
   const line = {
     ts: new Date().toISOString(),
+    phase: run.phase,
+    state: run.stateName,
     model: message.model,
     stop_reason: message.stop_reason,
     usage: message.usage,
   };
-  fs.appendFileSync(USAGE_LOG, JSON.stringify(line) + "\n");
+  fs.appendFileSync(usageLog, JSON.stringify(line) + "\n");
 }
