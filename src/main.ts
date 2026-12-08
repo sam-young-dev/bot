@@ -3,8 +3,16 @@ import "./env.js";
 import path from "node:path";
 import readline from "node:readline/promises";
 import Anthropic from "@anthropic-ai/sdk";
-import { DREAM_AT, EFFORT, HEARTBEAT_EVERY, MODEL } from "./config.js";
-import { Printer, printSent, WakePrinter } from "./log.js";
+import {
+  DREAM_AT,
+  EFFORT,
+  HEARTBEAT_EVERY,
+  MODEL,
+  TELEGRAM_APPROVAL_TIMEOUT_MS,
+  TELEGRAM_BOT_TOKEN,
+  TELEGRAM_OWNER_ID,
+} from "./config.js";
+import { Printer, printIncoming, printSent, type TurnObserver, WakePrinter } from "./log.js";
 import { type History, runTurn } from "./loop.js";
 import { describeFeatures, LATEST_PHASE, ROOT, type Run } from "./phases.js";
 import { describeError, startRun } from "./startup.js";
@@ -16,13 +24,16 @@ import { claudeDreamer, dream, type DreamResult, lineDiff, parseClock, readDream
 import { inWake, setSink, userMessage } from "./proactive/outbox.js";
 import { describeTasks, listTasks } from "./proactive/schedule.js";
 import { heartbeatChecks, initHeartbeatFile, proactivitySummary, runWake, startProactivity, type Wake } from "./proactive/wake.js";
+import { type Channel, ChannelObserver, type Incoming, setLiveChannels } from "./channels/channel.js";
+import { TelegramChannel } from "./channels/telegram.js";
 
 const USAGE = `Usage: npm run phaseN [-- options]   (or: tsx src/main.ts [options])
   --phase N         which phase to run (default: BOT_PHASE, else ${LATEST_PHASE})
   --state NAME      use another state folder under runs/, e.g. --state phase-1
   --fresh           delete this phase's state folder (runs/phase-N/) and start over
   --dream-at TIME   when the nightly dream runs: 15:20, 3:20pm, or "off" (Phase 4+, default ${DREAM_AT})
-  --heartbeat EVERY how often the heartbeat runs: 1m, 30m, 2h, or "off" (Phase 5+, default ${HEARTBEAT_EVERY})`;
+  --heartbeat EVERY how often the heartbeat runs: 1m, 30m, 2h, or "off" (Phase 5+, default ${HEARTBEAT_EVERY})
+Environment (Phase 6+): TELEGRAM_BOT_TOKEN and TELEGRAM_OWNER_ID turn on Telegram (see README).`;
 
 const HELP = `Commands:
   /reset      start a new conversation
@@ -34,6 +45,12 @@ const HELP = `Commands:
   /heartbeat  run a heartbeat now (Phase 5+)
   /help       show this list
   /exit       quit (or press Ctrl+C)`;
+
+const TELEGRAM_HELP = `I'm the same bot as in your terminal: same memory, same conversation. Just type.
+/reset starts a new conversation (in the terminal too)
+/tasks shows scheduled tasks and the heartbeat
+/features shows what I can do
+/help shows this`;
 
 function featureSummary(run: Run): string {
   return `Layers: ${describeFeatures(run.features)}\nTools: ${toolNames(run.features).join(", ")}`;
@@ -56,6 +73,7 @@ async function main() {
 
   const client = new Anthropic();
   const printer = new Printer();
+  /** The one conversation. Phase 6: the terminal and Telegram both add to it. */
   let history: History = [];
 
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
@@ -67,6 +85,13 @@ async function main() {
   // Ctrl+D, or the end of piped input, closes stdin: finish quietly.
   let closed = false;
   rl.on("close", () => (closed = true));
+  /** After something printed between your messages, show the prompt again. */
+  const reprompt = () => {
+    if (!closed) rl.prompt(true);
+  };
+
+  /** Phase 6: the channel the running chat turn came from; undefined is the terminal. */
+  let turnChannel: Channel | undefined;
 
   /** Shows an email the bot wants to send and waits for y/N. Anything but "y"/"yes" is a no. */
   const confirmSend = async (summary: string): Promise<boolean> => {
@@ -74,6 +99,19 @@ async function main() {
     if (inWake()) {
       printer.info("(The bot tried to send an email on its own during a wake. Not sent: emails need you there to approve them.)");
       return false;
+    }
+    // Phase 6: ask where the request came from, since that's where you are.
+    if (turnChannel) {
+      const label = turnChannel.label;
+      console.log(`\n──── email to send (approve it in ${label}) ────\n${summary}\n───────────────────────`);
+      try {
+        const yes = await turnChannel.confirm(summary);
+        printer.info(yes ? "Sending." : "Not sent.");
+        return yes;
+      } catch (err) {
+        printer.error(`Couldn't ask in ${label}, so it's not sent: ${describeError(err)}`);
+        return false;
+      }
     }
     console.log(`\n──── email to send ────\n${summary}\n───────────────────────`);
     if (closed) return false;
@@ -103,29 +141,76 @@ async function main() {
     loadMemory();
   }
 
-  // One thing at a time: a chat turn, a dream or a wake. Background jobs
-  // (the dream, wakes) skip a check while something runs; a message you type
-  // during a wake waits for it to finish.
-  let inTurn = false;
-  let inDream = false;
-  let wakeRunning: Promise<void> | undefined;
-  const busy = () => inTurn || inDream || wakeRunning !== undefined;
+  // Phase 6: Telegram, if it's set up. It's live (in the prompt, getting
+  // messages) only with an owner: without one it just prints who writes.
+  const channelNotes: string[] = [];
+  let telegram: TelegramChannel | undefined;
+  if (run.features.channels.includes("telegram")) {
+    const owner = TELEGRAM_OWNER_ID === undefined ? undefined : Number(TELEGRAM_OWNER_ID);
+    if (!TELEGRAM_BOT_TOKEN) {
+      channelNotes.push("Telegram: off. Put TELEGRAM_BOT_TOKEN in .env to turn it on (see README).");
+    } else if (owner !== undefined && !Number.isSafeInteger(owner)) {
+      channelNotes.push(`Telegram: off. TELEGRAM_OWNER_ID must be your numeric Telegram user id (got "${TELEGRAM_OWNER_ID}").`);
+    } else {
+      const tg = new TelegramChannel({
+        token: TELEGRAM_BOT_TOKEN,
+        ownerId: owner,
+        approvalTimeoutMs: TELEGRAM_APPROVAL_TIMEOUT_MS,
+        log: (msg) => {
+          printer.info(`\n${msg}`);
+          reprompt();
+        },
+      });
+      try {
+        const name = await tg.connect();
+        telegram = tg;
+        channelNotes.push(
+          owner !== undefined
+            ? `Telegram: @${name}, answering only user ${owner}`
+            : `Telegram: @${name}, but TELEGRAM_OWNER_ID isn't set, so it answers no one. Message @${name} and your id prints here.`,
+        );
+      } catch (err) {
+        channelNotes.push(`Telegram: off. ${describeError(err)}`);
+      }
+    }
+  }
+  const liveTelegram = telegram?.ownerId !== undefined ? telegram : undefined;
+  setLiveChannels(liveTelegram ? ["cli", "telegram"] : ["cli"]);
+
+  // One thing at a time: a chat turn (from any channel), a dream or a wake.
+  // Background jobs (the nightly dream, the scheduler) skip a check while
+  // something runs; messages wait their turn.
+  let pending = 0;
+  let queue: Promise<unknown> = Promise.resolve();
+  const exclusive = <T,>(fn: () => Promise<T>): Promise<T> => {
+    pending++;
+    const job = queue.then(fn);
+    queue = job
+      .then(
+        () => {},
+        () => {},
+      )
+      .finally(() => pending--);
+    return job;
+  };
+  const busy = () => pending > 0;
+  const idle = async () => {
+    while (pending > 0) await queue;
+  };
+
   const dreaming = run.features.memory && run.features.dreaming;
   const dreamer = claudeDreamer(client);
 
   /** Phase 4: runs one dream and prints what changed. */
-  const runDream = async (why: "nightly" | "manual") => {
-    if (inDream) return printer.info("Already dreaming.");
-    inDream = true;
-    printer.info(why === "nightly" ? "\n(dreaming: the nightly MEMORY.md tidy-up)" : "Dreaming…");
-    try {
-      showDream(await dream(dreamer, { force: why === "manual" }), printer);
-    } catch (err) {
-      printer.error(`Dream failed: ${describeError(err)}`);
-    } finally {
-      inDream = false;
-    }
-  };
+  const runDream = (why: "nightly" | "manual") =>
+    exclusive(async () => {
+      printer.info(why === "nightly" ? "\n(dreaming: the nightly MEMORY.md tidy-up)" : "Dreaming…");
+      try {
+        showDream(await dream(dreamer, { force: why === "manual" }), printer);
+      } catch (err) {
+        printer.error(`Dream failed: ${describeError(err)}`);
+      }
+    });
 
   // Phase 4: the nightly dream, checked every 30 seconds while the bot runs.
   let nightly: ReturnType<typeof scheduleDaily> | undefined;
@@ -133,7 +218,7 @@ async function main() {
     nightly = scheduleDaily(parseClock(dreamClock), async () => {
       if (busy()) return false; // try again in 30 seconds
       await runDream("nightly");
-      if (!closed) rl.prompt(true);
+      reprompt();
       return true;
     });
   }
@@ -141,8 +226,8 @@ async function main() {
   // Phase 5: proactivity. Messages the bot sends on its own print here;
   // the wake itself prints dimmed, like a note to self.
   const wakePrinter = new WakePrinter();
-  const doWake = (wake: Wake, fromCommand = false): Promise<void> => {
-    const job = (async () => {
+  const doWake = (wake: Wake, fromCommand = false): Promise<void> =>
+    exclusive(async () => {
       printer.info(
         wake.kind === "task"
           ? `\n(woken by scheduled task ${wake.due.task.id}: ${wake.due.task.task})`
@@ -157,13 +242,8 @@ async function main() {
       } catch (err) {
         printer.error(`Wake failed: ${describeError(err)}`);
       }
-      if (!closed && !fromCommand) rl.prompt(true);
-    })();
-    wakeRunning = job;
-    return job.finally(() => {
-      if (wakeRunning === job) wakeRunning = undefined;
+      if (!fromCommand) reprompt();
     });
-  };
 
   let proactivity: ReturnType<typeof startProactivity> | undefined;
   if (run.features.heartbeat) {
@@ -171,6 +251,8 @@ async function main() {
     setSink((m) => {
       wakePrinter.endLine();
       printSent(m);
+      // Phase 6: and to your phone.
+      liveTelegram?.send(m.text).catch((err) => printer.error(`Couldn't send it to Telegram: ${describeError(err)}`));
     });
     proactivity = startProactivity({
       heartbeatMs,
@@ -180,14 +262,103 @@ async function main() {
     });
   }
 
+  /**
+   * One chat turn on the shared conversation. `text` is what the model and
+   * the daily notes see (tagged with its channel); `observer` shows the turn.
+   */
+  const chatTurn = async (text: string, channel: Channel | undefined, observer: TurnObserver) => {
+    const conversation = history;
+    const turnStart = conversation.length;
+    // Phase 5: anything the bot sent on its own since your last message rides along in front of it.
+    const { message: userMsg, restore } = userMessage(text);
+    conversation.push(userMsg);
+    process.stdout.write("bot › ");
+
+    turnChannel = channel;
+    try {
+      const stats = await runTurn(client, conversation, observer);
+      const web = stats.webSearches + stats.webFetches > 0 ? ` · ${stats.webSearches} search(es), ${stats.webFetches} fetch(es)` : "";
+      observer.info(
+        `[${stats.steps} step(s) · ${stats.inputTokens} in (${stats.cacheReadTokens} cached) · ${stats.outputTokens} out${web}]`,
+      );
+      // Phase 3: log the exchange to today's daily note.
+      if (run.features.memory) {
+        await appendDaily(text, conversation.slice(turnStart + 1)).catch((err) =>
+          observer.error(`Couldn't write the daily note: ${err instanceof Error ? err.message : err}`),
+        );
+      }
+    } catch (err) {
+      observer.error(describeError(err));
+      // If the turn failed before the bot replied at all, drop the unanswered
+      // message so you can just retype it. (Removing the last message is safe;
+      // editing earlier ones is not.)
+      if (conversation.at(-1) === userMsg) {
+        conversation.pop();
+        restore();
+      }
+    } finally {
+      turnChannel = undefined;
+    }
+  };
+
+  /** Phase 6: a message from Telegram. Printed here too, so the terminal shows the whole conversation. */
+  const fromTelegram = (tg: TelegramChannel) => (m: Incoming) => {
+    const text = m.text.trim();
+    if (!text) return;
+    if (text.startsWith("/")) return void telegramCommand(tg, text);
+    void exclusive(async () => {
+      printIncoming("Telegram", text);
+      const mins = Math.round((Date.now() - m.sentAt.getTime()) / 60_000);
+      const age = mins < 2 ? "" : mins < 90 ? `, sent ${mins} min ago` : `, sent ${Math.round(mins / 60)} h ago`;
+      const observer = new ChannelObserver(printer, (t) => tg.send(t), (err) =>
+        printer.error(`Couldn't send to Telegram: ${describeError(err)}`),
+      );
+      tg.typing();
+      const typing = setInterval(() => tg.typing(), 4_000);
+      try {
+        await chatTurn(`[via Telegram${age}] ${text}`, tg, observer);
+      } finally {
+        clearInterval(typing);
+      }
+      await observer.done();
+      if (observer.sent === 0) await tg.send("(no reply)").catch(() => {});
+      console.log();
+      reprompt();
+    });
+  };
+
+  const telegramCommand = (tg: TelegramChannel, raw: string) =>
+    exclusive(async () => {
+      const cmd = raw.split(/\s+/)[0].replace(/@\w+$/, "").toLowerCase();
+      let reply: string;
+      if (cmd === "/start" || cmd === "/help") reply = TELEGRAM_HELP;
+      else if (cmd === "/reset") {
+        history = [];
+        if (run.features.memory) loadMemory();
+        printer.info("\n(Telegram: /reset. Started a new conversation.)");
+        reprompt();
+        reply = "Started a new conversation.";
+      } else if (cmd === "/tasks") {
+        reply = proactivity ? `${proactivitySummary(heartbeatMs)}\n${describeTasks(listTasks())}` : "Proactivity is off in this phase.";
+      } else if (cmd === "/features") {
+        reply = `Phase ${run.phase}\n${featureSummary(run)}`;
+      } else {
+        reply = `${cmd} only works in the terminal. Here: /reset, /tasks, /features, /help.`;
+      }
+      await tg.send(reply).catch((err) => printer.error(`Couldn't send to Telegram: ${describeError(err)}`));
+    });
+
   console.log(`Bot (phase ${run.phase}) · ${MODEL} · effort ${EFFORT}`);
   console.log(featureSummary(run));
   for (const note of apiNotes) console.log(note);
   if (run.features.memory) console.log(`Memory: ${path.relative(ROOT, run.paths.memory)} · ${memorySummary(run)}`);
   if (dreaming) console.log(`Dreaming: ${dreamSummary(run, nightly?.next())}`);
   if (proactivity) console.log(`Proactivity: ${proactivitySummary(heartbeatMs)}`);
+  for (const note of channelNotes) console.log(note);
   console.log(`State: ${path.relative(ROOT, run.paths.state)}${run.stateName !== `phase-${run.phase}` ? " (borrowed)" : ""}`);
   console.log(`Type a message, or /help.\n`);
+
+  if (telegram) telegram.start(fromTelegram(telegram));
 
   while (!closed) {
     let input: string;
@@ -199,10 +370,10 @@ async function main() {
     }
     if (!input) continue;
 
-    // A wake started while you were typing: let it finish first.
-    if (wakeRunning) {
-      printer.info("(waiting for the bot to finish what it's doing on its own…)");
-      while (wakeRunning) await wakeRunning;
+    // A wake or a message from another channel is running: let it finish first.
+    if (busy()) {
+      printer.info("(waiting for the bot to finish what it's doing…)");
+      await idle();
     }
 
     if (input === "/exit") break;
@@ -260,41 +431,19 @@ ${dreaming ? `Dreaming: ${dreamSummary(run, nightly?.next())}\n` : ""}The files 
       continue;
     }
 
-    const turnStart = history.length;
-    // Phase 5: anything the bot sent on its own since your last message rides along in front of it.
-    const { message: userMsg, restore } = userMessage(input);
-    history.push(userMsg);
-    process.stdout.write("bot › ");
-
-    inTurn = true;
-    try {
-      const stats = await runTurn(client, history, printer);
-      const web = stats.webSearches + stats.webFetches > 0 ? ` · ${stats.webSearches} search(es), ${stats.webFetches} fetch(es)` : "";
-      printer.info(
-        `[${stats.steps} step(s) · ${stats.inputTokens} in (${stats.cacheReadTokens} cached) · ${stats.outputTokens} out${web}]`,
-      );
-      // Phase 3: log the exchange to today's daily note.
-      if (run.features.memory) {
-        await appendDaily(input, history.slice(turnStart + 1)).catch((err) =>
-          printer.error(`Couldn't write the daily note: ${err instanceof Error ? err.message : err}`),
-        );
-      }
-    } catch (err) {
-      printer.error(describeError(err));
-      // If the turn failed before the bot replied at all, drop the unanswered
-      // message so you can just retype it. (Removing the last message is safe;
-      // editing earlier ones is not.)
-      if (history.at(-1) === userMsg) {
-        history.pop();
-        restore();
-      }
-    } finally {
-      inTurn = false;
-    }
+    await exclusive(() => chatTurn(input, undefined, printer));
     console.log();
   }
 
+  const inputEnded = closed; // Ctrl+D or no stdin, rather than /exit
   rl.close();
+  // Phase 6: with no terminal input (Ctrl+D, or running under pm2), keep answering on Telegram.
+  if (inputEnded && liveTelegram) {
+    console.log("No terminal input; still listening on Telegram. Press Ctrl+C to stop.");
+    process.on("SIGINT", () => process.exit(0));
+    return;
+  }
+  telegram?.stop();
 }
 
 /** Phase 4: prints a dream's result: what it read, the diff, and where the old file went. */

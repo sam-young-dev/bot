@@ -9,6 +9,7 @@
     "phase3": "tsx src/main.ts --phase 3",
     "phase4": "tsx src/main.ts --phase 4",
     "phase5": "tsx src/main.ts --phase 5",
+    "phase6": "tsx src/main.ts --phase 6",
     "web": "tsx src/web/server.ts",
     "typecheck": "tsc --noEmit && tsc --noEmit -p web",
     "test:tools": "tsx scripts/test-tools.ts",

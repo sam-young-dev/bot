@@ -29,6 +29,8 @@ import {
   type TurnRunner,
   wakePrompt,
 } from "../src/proactive/wake.js";
+import { ChannelObserver } from "../src/channels/channel.js";
+import { splitMessage, TelegramChannel, type Update } from "../src/channels/telegram.js";
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bot-test-tools-"));
 
@@ -121,7 +123,159 @@ async function main() {
   await dreamChecks();
   await proactiveChecks();
   await approvalChecks();
+  await channelChecks();
   console.log("All tool checks passed.");
+}
+
+/** Phase 6: Telegram against a fake Bot API, and the observer that streams replies to a channel. */
+async function channelChecks() {
+  const TOKEN = "123:SECRET";
+  const calls: { method: string; params: any }[] = [];
+  let replies: Record<string, unknown> = {};
+  const fakeFetch = (async (url: string, init: RequestInit) => {
+    const method = String(url).split("/").pop()!;
+    assert.ok(String(url).startsWith(`https://api.telegram.org/bot${TOKEN}/`));
+    calls.push({ method, params: JSON.parse(String(init.body)) });
+    const result = method in replies ? replies[method] : method === "sendMessage" ? { message_id: 99 } : true;
+    return new Response(JSON.stringify({ ok: true, result }));
+  }) as typeof fetch;
+  const logs: string[] = [];
+  const make = (ownerId?: number, approvalTimeoutMs = 60_000) =>
+    new TelegramChannel({ token: TOKEN, ownerId, fetch: fakeFetch, log: (m) => logs.push(m), approvalTimeoutMs });
+  const got: string[] = [];
+  const onMessage = (m: { text: string }) => got.push(m.text);
+  const msg = (fromId: number, text?: string, chatType = "private"): Update => ({
+    update_id: 1,
+    message: { message_id: 1, from: { id: fromId, first_name: "Sam" }, chat: { id: fromId, type: chatType }, date: 1_800_000_000, text },
+  });
+  const sends = () => calls.filter((c) => c.method === "sendMessage");
+
+  replies = { getMe: { id: 1, username: "my_bot" } };
+  assert.equal(await make().connect(), "my_bot");
+
+  // No owner yet: answer no one, print the writer's id once, and tell them how to claim the bot.
+  const unclaimed = make();
+  await unclaimed.handleUpdate(msg(42, "hi"), onMessage);
+  await unclaimed.handleUpdate(msg(42, "hello?"), onMessage);
+  assert.deepEqual(got, []);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /TELEGRAM_OWNER_ID=42/);
+  assert.equal(sends().length, 1);
+  assert.match(sends()[0].params.text, /TELEGRAM_OWNER_ID=42/);
+  await assert.rejects(unclaimed.send("x"), /TELEGRAM_OWNER_ID isn't set/);
+
+  // With an owner: only the owner, only in a private chat, only text.
+  calls.length = 0;
+  logs.length = 0;
+  const tg = make(42);
+  await tg.handleUpdate(msg(7, "let me in"), onMessage);
+  await tg.handleUpdate(msg(7, "please"), onMessage);
+  await tg.handleUpdate(msg(42, "in a group", "group"), onMessage);
+  assert.deepEqual(got, []);
+  assert.equal(sends().length, 0, "strangers get no answer");
+  assert.equal(logs.length, 1, "a stranger is logged once");
+  await tg.handleUpdate(msg(42, "hello from my phone"), onMessage);
+  assert.deepEqual(got, ["hello from my phone"]);
+  await tg.handleUpdate(msg(42), onMessage); // a photo or sticker
+  assert.match(sends()[0].params.text, /only read text/);
+  assert.equal(got.length, 1);
+
+  // Long messages are split under Telegram's 4096 limit, at line breaks.
+  calls.length = 0;
+  const long = Array.from({ length: 300 }, (_, i) => `line ${i} ${"x".repeat(20)}`).join("\n");
+  await tg.send(long);
+  assert.ok(sends().length >= 2);
+  for (const c of sends()) assert.ok(c.params.text.length <= 4096);
+  assert.equal(sends().map((c) => c.params.text).join("\n"), long);
+  assert.deepEqual(splitMessage("a".repeat(10), 4), ["aaaa", "aaaa", "aa"]);
+  assert.deepEqual(splitMessage("  short  "), ["short"]);
+
+  // Email approval: buttons go to the owner, and only the owner's tap counts.
+  calls.length = 0;
+  const tap = (fromId: number, data: string): Update => ({ update_id: 2, callback_query: { id: "cb", from: { id: fromId }, data } });
+  let answer = tg.confirm("To: a@example.com\nSubject: Hi");
+  await new Promise((r) => setImmediate(r));
+  const buttons = sends()[0].params.reply_markup.inline_keyboard[0];
+  assert.deepEqual(buttons.map((b: any) => b.text), ["Send", "Don't send"]);
+  await tg.handleUpdate(tap(7, buttons[0].callback_data), onMessage); // a stranger can't approve
+  await tg.handleUpdate(tap(42, buttons[0].callback_data), onMessage);
+  assert.equal(await answer, true);
+  assert.ok(calls.some((c) => c.method === "editMessageText" && /Approved/.test(c.params.text)), "the buttons are replaced by the outcome");
+  answer = tg.confirm("another");
+  await new Promise((r) => setImmediate(r));
+  await tg.handleUpdate(tap(42, sends().at(-1)!.params.reply_markup.inline_keyboard[0][1].callback_data), onMessage);
+  assert.equal(await answer, false);
+  // No answer in time is a no; so is stopping the bot.
+  assert.equal(await make(42, 20).confirm("slow"), false);
+  const stopping = make(42);
+  answer = stopping.confirm("bye");
+  await new Promise((r) => setImmediate(r));
+  stopping.stop();
+  assert.equal(await answer, false);
+
+  // The token is in the URL: it never shows up in an error.
+  const failing = new TelegramChannel({
+    token: TOKEN,
+    ownerId: 42,
+    approvalTimeoutMs: 1000,
+    log: () => {},
+    fetch: (async () => {
+      throw new Error(`connect failed for https://api.telegram.org/bot${TOKEN}/sendMessage`);
+    }) as typeof fetch,
+  });
+  await assert.rejects(failing.send("x"), (err: Error) => !err.message.includes("SECRET") && err.message.includes("<token>"));
+  const apiError = new TelegramChannel({
+    token: TOKEN,
+    ownerId: 42,
+    approvalTimeoutMs: 1000,
+    log: () => {},
+    fetch: (async () => new Response(JSON.stringify({ ok: false, error_code: 403, description: "Forbidden" }))) as typeof fetch,
+  });
+  await assert.rejects(apiError.send("x"), /press Start/);
+
+  // The observer sends reply text in pieces (before each tool call, and at the end), and errors too.
+  const terminal: string[] = [];
+  const quiet: TurnObserver = {
+    step: () => {},
+    thinking: () => {},
+    text: (d) => void terminal.push(d),
+    endLine: () => {},
+    toolCall: () => {},
+    toolResult: () => {},
+    info: () => {},
+    error: () => {},
+  };
+  const out: string[] = [];
+  const obs = new ChannelObserver(quiet, async (t) => void out.push(t), () => {});
+  obs.step(1);
+  obs.thinking("hmm");
+  obs.text("Let me ");
+  obs.text("check.");
+  obs.toolCall("get_time", {});
+  obs.toolResult("get_time", "noon", false);
+  obs.step(2);
+  obs.text("It's noon.");
+  obs.endLine();
+  obs.info("[2 steps]");
+  obs.error("Rate limited.");
+  await obs.done();
+  assert.deepEqual(out, ["Let me check.", "It's noon.", "⚠️ Rate limited."]);
+  assert.equal(terminal.join(""), "Let me check.It's noon.", "the terminal still sees everything");
+  assert.equal(obs.sent, 3);
+  // A failed send doesn't stop the next one.
+  const errors: unknown[] = [];
+  const flaky = new ChannelObserver(quiet, async (t) => {
+    if (t === "one") throw new Error("down");
+    out.push(t);
+  }, (e) => errors.push(e));
+  flaky.text("one");
+  flaky.endLine();
+  flaky.text("two");
+  await flaky.done();
+  assert.equal(errors.length, 1);
+  assert.equal(out.at(-1), "two");
+
+  console.log("channel checks passed.");
 }
 
 /** Web UI: the email approval queue that stands in for the terminal's y/N. */

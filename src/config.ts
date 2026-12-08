@@ -67,3 +67,15 @@ export const SCHEDULER_TICK_MS = 15_000;
 
 /** Phase 5: the most tasks that can be scheduled at once. */
 export const MAX_TASKS = 50;
+
+/** Phase 6 Telegram: the bot token from @BotFather. A secret: keep it in .env. Unset turns Telegram off. */
+export const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN?.trim() || undefined;
+
+/**
+ * Phase 6 Telegram: your numeric Telegram user id. The bot answers only you.
+ * Leave it unset at first: message the bot and it prints your id.
+ */
+export const TELEGRAM_OWNER_ID = process.env.TELEGRAM_OWNER_ID?.trim() || undefined;
+
+/** Phase 6 Telegram: an email waiting for your tap in Telegram is not sent after this long. */
+export const TELEGRAM_APPROVAL_TIMEOUT_MS = 10 * 60_000;

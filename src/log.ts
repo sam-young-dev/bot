@@ -123,6 +123,12 @@ export function printSent(m: { text: string; source: string; at: string }) {
   console.log(`\x07\n${magenta("bot ›")} ${m.text}\n${dim(`       (on its own: ${m.source}, ${time})`)}`);
 }
 
+/** Phase 6: a message that came in on another channel, shown in the terminal so the log stays complete. */
+export function printIncoming(label: string, text: string) {
+  const blue = (s: string) => `\x1b[1;34m${s}\x1b[0m`;
+  console.log(`\n${blue(`you (${label}) ›`)} ${text}`);
+}
+
 function preview(s: string, max: number): string {
   const flat = s.replace(/\s+/g, " ");
   return flat.length > max ? flat.slice(0, max) + "…" : flat;

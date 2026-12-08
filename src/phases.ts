@@ -9,7 +9,7 @@ import path from "node:path";
  */
 
 /** The newest phase that's been built. `npm start` runs this one. */
-export const LATEST_PHASE = 5;
+export const LATEST_PHASE = 6;
 
 /** Project root (where you run `npm start`). */
 export const ROOT = process.cwd();
@@ -32,7 +32,7 @@ export interface Features {
   dreaming: boolean;
   /** Phase 5: proactivity: the heartbeat, scheduled tasks, and send_message. */
   heartbeat: boolean;
-  /** Phase 6: which channels the bot listens on. */
+  /** Phase 6: which channels the bot can listen on (Telegram only once its token is set). */
   channels: string[];
   /** Phase 7: auto / ask / blocked tool tiers. */
   permissions: boolean;
@@ -55,6 +55,7 @@ PHASES[2] = { ...PHASES[1], bash: true, web: true, apis: true, sendEmail: true }
 PHASES[3] = { ...PHASES[2], memory: true };
 PHASES[4] = { ...PHASES[3], dreaming: true };
 PHASES[5] = { ...PHASES[4], heartbeat: true };
+PHASES[6] = { ...PHASES[5], channels: ["cli", "telegram"] };
 
 export function featuresFor(phase: number): Features {
   const features = PHASES[phase];

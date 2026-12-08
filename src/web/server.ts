@@ -195,6 +195,8 @@ async function main() {
     console.log(`Bot (phase ${run.phase}) · ${MODEL} · effort ${EFFORT} · state ${path.relative(ROOT, run.paths.state)}`);
     console.log(`Tools: ${toolNames(run.features).join(", ")}`);
     for (const note of apiNotes) console.log(note);
+    // Phase 6: Telegram belongs to the terminal bot (only one process can read a bot's messages).
+    if (run.features.channels.includes("telegram")) console.log(`Telegram isn't connected here; it runs with the terminal bot (npm run phase${run.phase}).`);
     console.log(`\nOpen http://localhost:${PORT} (Ctrl+C to stop). Each step also prints here.\n`);
   });
 }

@@ -2,7 +2,7 @@
 
 A personal bot built one layer at a time. See [PLAN.md](PLAN.md) for the roadmap.
 
-**Current: Phase 5.** Every earlier phase still runs, so you can send two phases the same prompt and see what each layer adds.
+**Current: Phase 6.** Every earlier phase still runs, so you can send two phases the same prompt and see what each layer adds.
 
 | Phase | Run it | Adds |
 |---|---|---|
@@ -10,7 +10,8 @@ A personal bot built one layer at a time. See [PLAN.md](PLAN.md) for the roadmap
 | 2 | `npm run phase2` | `bash` in a sandbox container, Anthropic's server-side `web_search` and `web_fetch`, and Gmail and Google Calendar through Composio (read-only, plus sending email after you approve each one) |
 | 3 | `npm run phase3` | Memory: `SOUL.md`, `IDENTITY.md`, `USER.md` and `MEMORY.md` in the system prompt, a daily log of every exchange, and the `memory_search`, `remember` and `update_user_profile` tools |
 | 4 | `npm run phase4` | Dreaming: every night at 3 a.m. (and on `/dream`) the model rewrites `MEMORY.md` from the day's conversations, and the old version is kept as a backup |
-| 5 | `npm run phase5` (or `npm start`) | Proactivity: the bot speaks first. `schedule_task` for reminders and recurring jobs, a heartbeat that works through a checklist you write in `HEARTBEAT.md`, and `send_message` to reach you |
+| 5 | `npm run phase5` | Proactivity: the bot speaks first. `schedule_task` for reminders and recurring jobs, a heartbeat that works through a checklist you write in `HEARTBEAT.md`, and `send_message` to reach you |
+| 6 | `npm run phase6` (or `npm start`) | Channels: the same bot on Telegram. One conversation and one memory across the terminal and your phone, and the bot's own messages reach your phone |
 
 ## Setup
 
@@ -29,6 +30,7 @@ npm run phase2 -- --fresh            # wipe runs/phase-2/ and start over
 npm run phase2 -- --state phase-1    # run Phase 2 on Phase 1's files (writes to them)
 npm run phase4 -- --dream-at 2:30pm  # dream at 2:30 p.m. instead of 3 a.m. (or 14:30; "off" turns the nightly dream off)
 npm run phase5 -- --heartbeat 1m     # heartbeat every minute instead of every 30 (30s at least; "off" turns it off, tasks still fire)
+# Phase 6's Telegram is set in .env (TELEGRAM_BOT_TOKEN, TELEGRAM_OWNER_ID): see Channels below
 ```
 
 Each phase keeps its own state (the `workspace/` folder its file tools and bash can see, plus `logs/usage.jsonl`) in `runs/phase-N/`, so phases don't see each other's files.
@@ -87,6 +89,11 @@ Phase 5 (also try these in Phase 4 to compare):
 - Then reply `haha, explain it`. The chat knows which joke you mean, though the joke was told in a separate wake.
 - `remind me every weekday at 9am to check the sprint board`, then `/tasks`, then `cancel that reminder`.
 - The heartbeat: open `runs/phase-5/memory/HEARTBEAT.md`, uncomment a check (or write one, like `- If a calendar event starts in the next hour, remind me`), and run `/heartbeat` to try it now, or start with `npm run phase5 -- --heartbeat 1m` and watch it. Most heartbeats should end in a dim `NO_REPLY`.
+
+Phase 6 (set up Telegram first: see [Channels](#channels-phase-6)):
+- Start in the terminal: `I'm planning a trip to Chicago next month, help me pick a weekend`. Then, on your phone in Telegram: `ok let's go with the second one, remind me in 2 minutes to book it`. It knows which weekend you mean, and the reminder arrives on your phone. The terminal shows both sides.
+- Compare with Phase 5: `ping me in 2 minutes with a joke` only appears if the terminal is in front of you; in Phase 6 it reaches your phone.
+- `send me an email with the plan` from Telegram: the email appears in Telegram with **Send** / **Don't send** buttons.
 
 Each step of the loop is printed as it runs: thinking (dim), tool calls (`→`), results (`←`), and token counts at the end of each turn. Server tools are marked `(server)`: Anthropic runs those during the model call, so their results arrive with the reply. Web search may also show `code_execution (server)` calls, which the API uses to filter search results before the model reads them. Token usage for every call is logged to `runs/phase-N/logs/usage.jsonl`, with the phase on each line.
 
@@ -148,11 +155,36 @@ Why a separate conversation instead of the chat: a heartbeat every half hour ins
 Some details:
 - **Heartbeats cost nothing until you write checks.** The `HEARTBEAT.md` template's examples are commented out, and a heartbeat with no checks (no bullet points outside `<!-- -->`) is skipped without calling the model. Each one that runs costs a model call, mostly cache reads.
 - **A task fires once, even if the bot was off.** Tasks that came due while the bot wasn't running fire when it starts, and the bot is told how late it is. A repeating task fires once for all the times it missed, then moves to its next time.
-- **It only works while the bot is running.** Keep a terminal open, or run it under `pm2` (`npm i -g pm2`, then `pm2 start npm --name bot -- run phase5`), though with pm2 there's no terminal to type in or see messages. Phase 6's channels (Telegram) fix that.
+- **It only works while the bot is running.** Keep a terminal open, or run it under `pm2` (`npm i -g pm2`, then `pm2 start npm --name bot -- run phase5`), though with pm2 there's no terminal to type in or see messages. Phase 6 fixes that: see [Channels](#channels-phase-6).
 - **Typing during a wake** makes your message wait until the wake finishes.
 - **No emails during a wake.** `GMAIL_SEND_EMAIL` needs you there to approve it, so a wake's send is refused. To have a scheduled email, ask the bot to remind you and send it together.
 - Wake calls are logged in `usage.jsonl` with `"kind": "wake"`. `/tasks` shows the heartbeat and the tasks; `/heartbeat` runs one now.
 - The time limits are in `src/config.ts`: `HEARTBEAT_EVERY`, `HEARTBEAT_QUIET_HOURS`, `SCHEDULER_TICK_MS` and `MAX_TASKS`.
+
+## Channels (Phase 6)
+
+Phase 6 can be reached on Telegram as well as in the terminal. It's still **one bot**: one conversation, one memory, one queue of work. A message from Telegram goes into the same conversation as the one you typed in the terminal, so you can start something at your desk and finish it on your phone.
+
+Setup (5 minutes, free):
+1. In Telegram, message [@BotFather](https://t.me/BotFather), send `/newbot`, and pick a name and a username. It gives you a token.
+2. Put it in `.env`: `TELEGRAM_BOT_TOKEN=123456:ABC...`.
+3. Run `npm run phase6`, open your bot in Telegram, press **Start**, and send anything. The bot doesn't answer yet; the terminal prints your user id.
+4. Put it in `.env`: `TELEGRAM_OWNER_ID=12345678`, and restart. The banner says `Telegram: @your_bot, answering only user 12345678`.
+
+How it works:
+- **Only you.** Anyone can find a Telegram bot by its username, and this one runs commands and reads your email. It answers only `TELEGRAM_OWNER_ID`, only in a one-to-one chat; everyone else gets no reply (the terminal notes them once).
+- **Long polling, no server.** The bot asks Telegram for new messages (`getUpdates`), so it works from a laptop with no public address. Messages sent while it was off arrive when it starts (Telegram keeps them for 24 hours), and the bot is told how old they are.
+- **The model knows where you are.** Telegram messages reach it as `[via Telegram] ...`, and the system prompt says replies go back where the message came from. That's the only prompt change, and it appears only once Telegram is live, so without a token Phase 6 sends exactly Phase 5's prompt.
+- **Replies arrive as they're written.** "Let me check…" is sent before the tools run, and the answer after. Telegram shows "typing…" meanwhile. Thinking, tool calls and token counts stay in the terminal, which shows the whole conversation from both places.
+- **Messages it sends on its own** (`send_message` from a reminder or heartbeat) go to the terminal and to Telegram.
+- **Emails are approved where you are.** A send asked for from Telegram shows the email there with **Send** / **Don't send** buttons; no tap in 10 minutes is a no. A send asked for in the terminal asks y/N there, as before.
+- **One thing at a time.** Turns from the terminal and Telegram, wakes and dreams wait for each other.
+- **Commands in Telegram:** `/reset` (starts a new conversation everywhere: there's only one), `/tasks`, `/features`, `/help`. The rest are terminal-only.
+- **Leave it running.** Without terminal input (Ctrl+D, or under pm2: `pm2 start npm --name bot -- run phase6`) the bot keeps answering on Telegram. `/exit` or Ctrl+C stops it.
+- **One process per bot token.** Telegram gives a bot's messages to one reader, so run Telegram in one phase at a time (or make a second bot for comparisons). The web UI doesn't connect to Telegram.
+- Text only for now: photos and voice notes get a short "text only" reply.
+
+The channel interface is in `src/channels/channel.ts`. Slack, Discord or iMessage would implement the same `start` / `send` / `confirm`.
 
 ## Gmail and Calendar (Phase 2)
 
@@ -204,13 +236,15 @@ The container gets only the workspace folder (at `/workspace`), 1 GB of memory, 
 | `src/proactive/schedule.ts` | Phase 5: the scheduled tasks in `schedule.json`: add, list, cancel, take the next due one, repeats |
 | `src/proactive/wake.ts` | Phase 5: the `<wake>` messages, running a wake, `HEARTBEAT.md`, quiet hours, and the scheduler loop |
 | `src/proactive/outbox.ts` | Phase 5: where `send_message` delivers (the terminal or the web page; Phase 6's channels plug in here), and the notes attached to your next message |
+| `src/channels/channel.ts` | Phase 6: the `Channel` interface, which channels are live, and the observer that streams a turn's replies to a channel |
+| `src/channels/telegram.ts` | Phase 6: Telegram over the Bot API (long polling, owner-only, approval buttons, message splitting) |
 | `src/tools/proactive.ts` | Phase 5: `schedule_task`, `list_tasks`, `cancel_task` and `send_message` |
 | `src/tools/` | Tool definitions (Zod schema + `run` + the `feature` that turns them on) and the registry that sends them to the API |
 | `src/tools/bash.ts` | Phase 2: the container sandbox for `bash` |
 | `src/integrations/composio.ts` | Phase 2: the Gmail/Calendar tool list (read-only plus the confirmed send), loading the tools, and running them |
 | `scripts/connect-google.ts` | `npm run connect`: links your Google account through Composio |
 | `src/config.ts` | Model, effort, step cap, sandbox settings, dream effort and time |
-| `src/main.ts` | The terminal chat and the `--phase` / `--state` / `--fresh` options |
+| `src/main.ts` | The terminal chat, the `--phase` / `--state` / `--fresh` options, and (Phase 6) routing every channel into the one conversation |
 | `scripts/test-phases.ts` | Offline checks of each phase's features, tools and prompt (`npm run test:phases`) |
 | `scripts/test-tools.ts` | Offline tool checks, including a real container if one is available (`npm run test:tools`). These make no API calls |
 

@@ -35,6 +35,13 @@ const EXPECTED_TOOLS: Record<number, string[]> = {
     "schedule_task", "list_tasks", "cancel_task", "send_message",
     "web_search", "web_fetch",
   ],
+  // Channels add no tools: Telegram is another way in to the same agent.
+  6: [
+    "get_time", "list_files", "read_file", "write_file", "bash",
+    "memory_search", "remember", "update_user_profile",
+    "schedule_task", "list_tasks", "cancel_task", "send_message",
+    "web_search", "web_fetch",
+  ],
 };
 
 /** Phase 1's prompt exactly as it was when Phase 1 was tagged. It must not change. */
@@ -135,6 +142,28 @@ async function main() {
   assert.equal(createRun(5).paths.heartbeat, path.join(RUNS_DIR, "phase-5", "memory", "HEARTBEAT.md"));
   // Earlier phases' prompts don't mention any of it.
   for (const p of [p1, p2, p3, p4]) assert.doesNotMatch(buildSystemPrompt(p), /schedule_task|send_message|<wake>/);
+
+  // Phase 6 adds Telegram to the channels, and nothing else.
+  const p6 = featuresFor(6);
+  assert.deepEqual({ ...p6, channels: ["cli"] }, p5);
+  assert.deepEqual(p6.channels, ["cli", "telegram"]);
+  // Until Telegram is live (token and owner set), the prompt is Phase 5's exactly.
+  assert.equal(buildSystemPrompt(p6), p5prompt);
+  const p6live = buildSystemPrompt(p6, [], ["cli", "telegram"]);
+  assert.match(p6live, /Messages from Telegram start with \[via Telegram\]/);
+  assert.match(p6live, /what you send with send_message goes to both/);
+  assert.doesNotMatch(p6live, /chatting in a terminal/);
+  // Only the last paragraph (where the bot is talking) differs from Phase 5's.
+  assert.equal(
+    p6live.replace(/\n\nYou talk with the user in two places[^\n]*$/, ""),
+    p5prompt.replace(/\n\nYou are chatting in a terminal[^\n]*$/, ""),
+  );
+  assert.deepEqual(buildSystem(p6, [], "MEM", ["cli", "telegram"]), [
+    { type: "text", text: p6live },
+    { type: "text", text: "MEM", cache_control: { type: "ephemeral" } },
+  ]);
+  // A phase without Telegram never mentions it, even if told it's live.
+  for (const p of [p1, p2, p3, p4, p5]) assert.equal(buildSystemPrompt(p, [], ["cli", "telegram"]), buildSystemPrompt(p));
 
   // The Composio allowlist only names read-only tools.
   const WRITE_WORDS = /SEND|CREATE|DRAFT_|DELETE|UPDATE|PATCH|MODIFY|INSERT|CLEAR|MOVE|TRASH|ADD_|REMOVE|WATCH|STOP|IMPORT|BATCH|REPLY|FORWARD|QUICK_ADD/;
