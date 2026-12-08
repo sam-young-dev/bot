@@ -29,7 +29,7 @@ import {
   type TurnRunner,
   wakePrompt,
 } from "../src/proactive/wake.js";
-import { ChannelObserver } from "../src/channels/channel.js";
+import { ChannelObserver, TOOL_LABELS } from "../src/channels/channel.js";
 import { splitMessage, TelegramChannel, type Update } from "../src/channels/telegram.js";
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bot-test-tools-"));
@@ -205,6 +205,16 @@ async function channelChecks() {
   await new Promise((r) => setImmediate(r));
   await tg.handleUpdate(tap(42, sends().at(-1)!.params.reply_markup.inline_keyboard[0][1].callback_data), onMessage);
   assert.equal(await answer, false);
+  // Phase 7: a tool call gets Allow / Deny, and the outcome says it ran or didn't.
+  calls.length = 0;
+  answer = tg.confirm("Allow bash?\n\n$ ls", TOOL_LABELS);
+  await new Promise((r) => setImmediate(r));
+  const toolButtons = sends()[0].params.reply_markup.inline_keyboard[0];
+  assert.deepEqual(toolButtons.map((b: any) => b.text), ["Allow", "Deny"]);
+  await tg.handleUpdate(tap(42, toolButtons[1].callback_data), onMessage);
+  assert.equal(await answer, false);
+  assert.ok(calls.some((c) => c.method === "answerCallbackQuery" && c.params.text === "Not run"));
+  assert.ok(calls.some((c) => c.method === "editMessageText" && /Declined: not run\./.test(c.params.text)));
   // No answer in time is a no; so is stopping the bot.
   assert.equal(await make(42, 20).confirm("slow"), false);
   const stopping = make(42);

@@ -1,4 +1,4 @@
-import type { Channel, Incoming } from "./channel.js";
+import { type Channel, type ConfirmLabels, EMAIL_LABELS, type Incoming } from "./channel.js";
 
 /**
  * Phase 6: Telegram, through the Bot API (https://core.telegram.org/bots/api)
@@ -70,6 +70,7 @@ export class TelegramError extends Error {
 
 interface PendingApproval {
   resolve: (yes: boolean) => void;
+  labels: ConfirmLabels;
   /** The message with the buttons, to edit once answered. */
   messageId?: number;
   text: string;
@@ -130,17 +131,18 @@ export class TelegramChannel implements Channel {
   }
 
   /**
-   * Sends `summary` with Send / Don't send buttons and waits for a tap.
-   * Only the owner's tap counts. No answer in time is a no.
+   * Sends `summary` with yes / no buttons (Send / Don't send unless `labels`
+   * says otherwise) and waits for a tap. Only the owner's tap counts. No
+   * answer in time is a no.
    */
-  async confirm(summary: string): Promise<boolean> {
+  async confirm(summary: string, labels: ConfirmLabels = EMAIL_LABELS): Promise<boolean> {
     const chatId = this.requireOwner();
     const id = String(this.nextApproval++);
     const text = truncate(summary, MAX_LENGTH - 100);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const answer = new Promise<boolean>((resolve) => {
-      this.approvals.set(id, { resolve, text });
-      timer = setTimeout(() => this.settle(id, false, "No answer in time: not sent."), this.opts.approvalTimeoutMs);
+      this.approvals.set(id, { resolve, text, labels });
+      timer = setTimeout(() => this.settle(id, false, `No answer in time: ${labels.notDone}.`), this.opts.approvalTimeoutMs);
     });
     try {
       const sent = (await this.call("sendMessage", {
@@ -149,8 +151,8 @@ export class TelegramChannel implements Channel {
         reply_markup: {
           inline_keyboard: [
             [
-              { text: "Send", callback_data: `yes:${id}` },
-              { text: "Don't send", callback_data: `no:${id}` },
+              { text: labels.yes, callback_data: `yes:${id}` },
+              { text: labels.no, callback_data: `no:${id}` },
             ],
           ],
         },
@@ -207,12 +209,12 @@ export class TelegramChannel implements Channel {
       return;
     }
     const yes = match[1] === "yes";
-    const known = this.approvals.has(match[2]);
+    const labels = this.approvals.get(match[2])?.labels;
     await this.call("answerCallbackQuery", {
       callback_query_id: q.id,
-      text: known ? (yes ? "Sending" : "Not sent") : "That's no longer waiting for an answer.",
+      text: labels ? capitalize(yes ? labels.doing : labels.notDone) : "That's no longer waiting for an answer.",
     }).catch(() => {});
-    this.settle(match[2], yes, yes ? "Approved: sending." : "Declined: not sent.");
+    if (labels) this.settle(match[2], yes, yes ? `Approved: ${labels.doing}.` : `Declined: ${labels.notDone}.`);
   }
 
   /** Answers an approval once, and replaces its buttons with the outcome. */
@@ -315,7 +317,11 @@ export function splitMessage(text: string, max = MAX_LENGTH): string[] {
 }
 
 function truncate(text: string, max: number): string {
-  return text.length <= max ? text : `${text.slice(0, max)}\n… (cut here; the whole email is in the terminal)`;
+  return text.length <= max ? text : `${text.slice(0, max)}\n… (cut here; the rest is in the terminal)`;
+}
+
+function capitalize(s: string): string {
+  return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
 function describeUser(u: User): string {

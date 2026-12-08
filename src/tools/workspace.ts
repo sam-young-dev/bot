@@ -6,6 +6,8 @@ import { defineTool } from "./types.js";
 
 const MAX_READ_BYTES = 100_000;
 const MAX_LIST_ENTRIES = 200;
+/** Phase 7: how much of a file the user sees when approving a write. */
+const PREVIEW_MAX = 3_000;
 
 function isInside(root: string, target: string): boolean {
   const rel = path.relative(root, target);
@@ -46,6 +48,7 @@ export async function resolveInWorkspace(p: string): Promise<string> {
 
 export const listFiles = defineTool({
   name: "list_files",
+  tier: "auto",
   description: "List files and folders in the workspace (recursively). Paths are relative to the workspace root.",
   input: z.object({
     folder: z.string().optional().describe('Folder inside the workspace to list. Defaults to the root ("").'),
@@ -68,6 +71,7 @@ export const listFiles = defineTool({
 
 export const readFile = defineTool({
   name: "read_file",
+  tier: "auto",
   description: "Read a text file from the workspace.",
   input: z.object({
     path: z.string().describe("File path relative to the workspace root, e.g. notes/todo.md"),
@@ -91,10 +95,39 @@ export const writeFile = defineTool({
     path: z.string().describe("File path relative to the workspace root, e.g. notes/todo.md"),
     contents: z.string().describe("The complete file contents"),
   }),
+  tier: "ask",
+  preview: ({ path: p, contents }) => {
+    const shown = contents.length > PREVIEW_MAX ? `${contents.slice(0, PREVIEW_MAX)}
+… (${contents.length - PREVIEW_MAX} more characters)` : contents;
+    return `Write ${Buffer.byteLength(contents)} bytes to workspace/${p}
+${"─".repeat(20)}
+${shown}`;
+  },
   run: async ({ path: p, contents }) => {
     const target = await resolveInWorkspace(p);
     await fs.mkdir(path.dirname(target), { recursive: true });
     await fs.writeFile(target, contents, "utf8");
     return `Wrote ${Buffer.byteLength(contents)} bytes to ${p}`;
+  },
+});
+
+/**
+ * Phase 7: deleting a file. It's here to show the `blocked` tier at work: the
+ * permission gate refuses every call before this code runs. The code itself is
+ * real (and limited to the workspace), so moving it to `ask` in a later phase
+ * would make it work.
+ */
+export const deleteFile = defineTool({
+  name: "delete_file",
+  feature: "permissions",
+  tier: "blocked",
+  description: "Delete a file in the workspace.",
+  input: z.object({
+    path: z.string().describe("File path relative to the workspace root"),
+  }),
+  run: async ({ path: p }) => {
+    const target = await resolveInWorkspace(p);
+    await fs.unlink(target);
+    return `Deleted ${p}`;
   },
 });

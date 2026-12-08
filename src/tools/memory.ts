@@ -7,6 +7,7 @@ import { defineTool } from "./types.js";
 export const memorySearch = defineTool({
   name: "memory_search",
   feature: "memory",
+  tier: "auto",
   description:
     "Search the daily notes: the log of every past conversation with the user (what they said, what you replied, which tools you used). " +
     "Keyword search: give the distinctive words you'd expect in the conversation, not a question. " +
@@ -21,6 +22,8 @@ export const memorySearch = defineTool({
 export const remember = defineTool({
   name: "remember",
   feature: "memory",
+  // Phase 7: only the bot's own notes, which you can read and the dream rewrites. Asking every time would stop it remembering.
+  tier: "auto",
   description:
     "Save a long-term fact to MEMORY.md, so you'll know it in future conversations. One short, self-contained fact per call " +
     '(e.g. "The user\'s sister Ana lives in Chicago"). Facts about the user\'s own preferences go in update_user_profile instead.',
@@ -33,6 +36,7 @@ export const remember = defineTool({
 export const updateUserProfile = defineTool({
   name: "update_user_profile",
   feature: "memory",
+  tier: "auto",
   description:
     "Add a preference or personal detail about the user to USER.md (e.g. \"Coffee order: oat milk flat white\"). " +
     "If it changes something already there, pass `replaces` with text from the old line, and that line is replaced instead of a new one being added.",

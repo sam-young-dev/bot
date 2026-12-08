@@ -17,7 +17,8 @@ import { loadGoogleTools, TOOLKIT_LABELS } from "../integrations/composio.js";
 import { describeFeatures, LATEST_PHASE, ROOT } from "../phases.js";
 import { describeError, startRun } from "../startup.js";
 import { stopSandbox } from "../tools/bash.js";
-import { setExternalTools, toolNames } from "../tools/registry.js";
+import { setExternalTools, toolNames, toolsByTier } from "../tools/registry.js";
+import { setApprover } from "../permissions.js";
 import { inWake, type SentMessage, setSink } from "../proactive/outbox.js";
 import { initHeartbeatFile, proactivitySummary, runWake, startProactivity } from "../proactive/wake.js";
 import { BotAgent, runExclusive, turnInProgress } from "./agent.js";
@@ -67,6 +68,7 @@ async function main() {
   if (run.features.apis) {
     const google = await loadGoogleTools({
       sendEmail: run.features.sendEmail,
+      permissions: run.features.permissions,
       confirm: async (summary) => {
         if (inWake()) {
           printer.info("(The bot tried to send an email on its own during a wake. Not sent: emails need you there to approve them.)");
@@ -80,6 +82,31 @@ async function main() {
     });
     setExternalTools(google.tools, google.connected.map((t) => TOOLKIT_LABELS[t]));
     apiNotes = google.notes;
+  }
+
+  // Phase 7: tool calls in the `ask` tier wait for your OK in the page, like emails.
+  if (run.features.permissions) {
+    setApprover(async ({ tool, summary }) => {
+      if (inWake()) return false;
+      const email = tool === "GMAIL_SEND_EMAIL";
+      printer.info(`
+──── ${email ? "email to send" : `${tool} wants your OK`} (approve it in the browser) ────
+${summary}`);
+      const yes = await requestApproval(
+        summary,
+        email
+          ? undefined
+          : {
+              title: `The bot wants to run ${tool}`,
+              yes: "Allow",
+              no: "Deny",
+              approved: `Approved. The bot is running ${tool}.`,
+              nothingDone: "nothing was run",
+            },
+      );
+      printer.info(yes ? (email ? "Sending." : "Running it.") : email ? "Not sent." : "Not run.");
+      return yes;
+    });
   }
 
   // Phase 3 memory.
@@ -155,6 +182,7 @@ async function main() {
       state: run.stateName,
       layers: describeFeatures(run.features),
       tools: toolNames(run.features),
+      tiers: run.features.permissions ? toolsByTier(run.features) : undefined,
       memory: run.features.memory ? memorySummary(run) : undefined,
       proactivity: run.features.heartbeat ? proactivitySummary(heartbeatMs) : undefined,
       notes: apiNotes,

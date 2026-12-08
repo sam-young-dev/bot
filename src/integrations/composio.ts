@@ -1,5 +1,6 @@
 import { Composio } from "@composio/core";
 import { COMPOSIO_USER_ID, GOOGLE_ACCOUNT } from "../config.js";
+import { type Features, getRun } from "../phases.js";
 import type { JsonTool } from "../tools/types.js";
 
 /**
@@ -12,8 +13,11 @@ import type { JsonTool } from "../tools/types.js";
  *      GMAIL_SEND_EMAIL when the `sendEmail` feature is on,
  *   2. any read-only tool that Composio tags as creating, updating or deleting is dropped, and
  *   3. every email is shown in the terminal and sent only if you type "y".
- * Other write tools (draft, delete, create event, ...) arrive with Phase 7's
- * permission tiers.
+ * Phase 7 adds the write tools in WRITE_TOOLS, each with a permission tier:
+ * drafting and creating or changing events are `ask` (you approve each call),
+ * deleting is `blocked` (refused by the gate, and not on the executor's
+ * allowlist either). In Phase 7 the gate asks about sending email too, so the
+ * tool's own confirmation step is skipped.
  */
 
 export const TOOLKITS = ["gmail", "googlecalendar"] as const;
@@ -40,6 +44,24 @@ export const READ_ONLY_TOOLS: Record<Toolkit, string[]> = {
   ],
 };
 
+/**
+ * Phase 7: tools that change things, with their permission tier. Only loaded
+ * with the `permissions` feature. A slug Composio doesn't return is skipped
+ * with a note at startup.
+ */
+export const WRITE_TOOLS: Record<Toolkit, { slug: string; tier: "ask" | "blocked" }[]> = {
+  gmail: [
+    { slug: "GMAIL_CREATE_EMAIL_DRAFT", tier: "ask" },
+    { slug: "GMAIL_MOVE_TO_TRASH", tier: "blocked" },
+    { slug: "GMAIL_DELETE_MESSAGE", tier: "blocked" },
+  ],
+  googlecalendar: [
+    { slug: "GOOGLECALENDAR_CREATE_EVENT", tier: "ask" },
+    { slug: "GOOGLECALENDAR_UPDATE_EVENT", tier: "ask" },
+    { slug: "GOOGLECALENDAR_DELETE_EVENT", tier: "blocked" },
+  ],
+};
+
 /** The one tool that sends. Offered only with the `sendEmail` feature, and every call is confirmed. */
 export const SEND_EMAIL_TOOL = "GMAIL_SEND_EMAIL";
 
@@ -59,9 +81,14 @@ export const SEND_EMAIL_FIELDS = [
   "from_email",
 ] as const;
 
-/** Every Composio tool the executor will run. */
-export function allowedTools(): string[] {
-  return [...Object.values(READ_ONLY_TOOLS).flat(), SEND_EMAIL_TOOL];
+/**
+ * Every Composio tool the executor will run in this phase. The write tools
+ * only from Phase 7, and never the blocked ones, so even a bug in the gate
+ * couldn't run them.
+ */
+export function allowedTools(features: Features = getRun().features): string[] {
+  const writes = features.permissions ? Object.values(WRITE_TOOLS).flat().filter((t) => t.tier === "ask").map((t) => t.slug) : [];
+  return [...Object.values(READ_ONLY_TOOLS).flat(), SEND_EMAIL_TOOL, ...writes];
 }
 
 /** Shows the user an email and returns true only if they approve sending it. */
@@ -133,6 +160,15 @@ export async function confirmAndSend(
   confirm: ConfirmSend,
   send: (args: Record<string, unknown>) => Promise<string>,
 ): Promise<string> {
+  const args = checkEmail(input);
+  if (!(await confirm(describeEmail(args)))) {
+    return "The user declined. The email was NOT sent. Don't try again unless they ask.";
+  }
+  return send(args);
+}
+
+/** Rejects fields we don't pass on (attachments) and emails with no one to send to. */
+export function checkEmail(input: unknown): Record<string, unknown> {
   const args = (input ?? {}) as Record<string, unknown>;
   const extra = Object.keys(args).filter((k) => !(SEND_EMAIL_FIELDS as readonly string[]).includes(k));
   if (extra.length > 0) {
@@ -141,10 +177,7 @@ export async function confirmAndSend(
   if (!args.recipient_email && !list(args.cc).length && !list(args.bcc).length) {
     throw new Error("Give at least one recipient (recipient_email, cc or bcc).");
   }
-  if (!(await confirm(describeEmail(args)))) {
-    return "The user declined. The email was NOT sent. Don't try again unless they ask.";
-  }
-  return send(args);
+  return args;
 }
 
 function list(v: unknown): unknown[] {
@@ -152,9 +185,14 @@ function list(v: unknown): unknown[] {
 }
 
 export interface LoadOptions {
-  /** Also offer GMAIL_SEND_EMAIL (the `sendEmail` feature). Needs `confirm`. */
+  /** Also offer GMAIL_SEND_EMAIL (the `sendEmail` feature). Needs `confirm`, or `permissions`. */
   sendEmail?: boolean;
   confirm?: ConfirmSend;
+  /**
+   * Phase 7: also load WRITE_TOOLS, and leave approving emails to the
+   * permission gate (GMAIL_SEND_EMAIL becomes an `ask` tool; `confirm` is unused).
+   */
+  permissions?: boolean;
 }
 
 export interface GoogleToolsResult {
@@ -204,14 +242,15 @@ export async function loadGoogleTools(opts: LoadOptions = {}): Promise<GoogleToo
         name: slug,
         description: `${schema.description ?? schema.name} (Read-only. Runs on the user's connected account.)`,
         feature: "apis",
+        tier: "auto",
         inputSchema: { type: "object", ...(schema.inputParameters ?? {}) },
         run: (input) => executeTool(composio, slug, version, input),
       });
     }
 
     let sending = false;
-    if (opts.sendEmail && opts.confirm && connected.includes("gmail")) {
-      const send = await sendEmailTool(composio, opts.confirm);
+    if (opts.sendEmail && (opts.permissions || opts.confirm) && connected.includes("gmail")) {
+      const send = await sendEmailTool(composio, opts.permissions ? undefined : opts.confirm);
       if (typeof send === "string") notes.push(send);
       else {
         tools.push(send);
@@ -219,9 +258,21 @@ export async function loadGoogleTools(opts: LoadOptions = {}): Promise<GoogleToo
       }
     }
 
+    let writes = 0;
+    if (opts.permissions) {
+      const loaded = await writeTools(composio, connected);
+      notes.push(...loaded.notes);
+      tools.push(...loaded.tools);
+      writes = loaded.tools.length;
+    }
+
     const labels = connected.map((t) => TOOLKIT_LABELS[t]).join(" + ");
     const account = GOOGLE_ACCOUNT ? ` as ${GOOGLE_ACCOUNT}` : "";
-    const mode = sending ? "read-only plus sending email (you approve each one)" : "read-only";
+    const mode = opts.permissions
+      ? `read (auto)${sending ? ", sending email (ask)" : ""}${writes > 0 ? `, ${writes} write tool(s) (ask or blocked)` : ""}`
+      : sending
+        ? "read-only plus sending email (you approve each one)"
+        : "read-only";
     notes.unshift(`Gmail/Calendar: ${labels}${account}, ${mode}, ${tools.length} tools.`);
     return { tools, connected, notes };
   } catch (err) {
@@ -229,8 +280,12 @@ export async function loadGoogleTools(opts: LoadOptions = {}): Promise<GoogleToo
   }
 }
 
-/** Builds the GMAIL_SEND_EMAIL tool, or returns a note saying why it's skipped. */
-async function sendEmailTool(composio: Composio, confirm: ConfirmSend): Promise<JsonTool | string> {
+/**
+ * Builds the GMAIL_SEND_EMAIL tool, or returns a note saying why it's skipped.
+ * With `confirm`, the tool asks before each send itself (Phases 2 to 6).
+ * Without it (Phase 7), it's an `ask` tool and the permission gate asks.
+ */
+async function sendEmailTool(composio: Composio, confirm: ConfirmSend | undefined): Promise<JsonTool | string> {
   const [schema] = await composio.tools.getRawComposioTools({ tools: [SEND_EMAIL_TOOL] });
   if (!schema) return `  skipped ${SEND_EMAIL_TOOL}: Composio didn't return it (renamed or retired?)`;
   const version = schema.version;
@@ -241,13 +296,48 @@ async function sendEmailTool(composio: Composio, confirm: ConfirmSend): Promise<
   const properties = Object.fromEntries(
     Object.entries(params.properties ?? {}).filter(([k]) => (SEND_EMAIL_FIELDS as readonly string[]).includes(k)),
   );
+  const send = (args: Record<string, unknown>) => executeTool(composio, SEND_EMAIL_TOOL, version, args);
   return {
     name: SEND_EMAIL_TOOL,
     description:
-      `${schema.description ?? schema.name} Before it goes out, the user sees the email in the terminal and must approve it; ` +
+      `${schema.description ?? schema.name} Before it goes out, the user sees the email${confirm ? " in the terminal" : ""} and must approve it; ` +
       "if they decline, nothing is sent. Attachments aren't supported. Runs on the user's connected account.",
     feature: "sendEmail",
+    tier: "ask",
+    // Phase 7: the gate shows this. Bad input is rejected before the user is asked.
+    preview: (input) => describeEmail(checkEmail(input)),
     inputSchema: { type: "object", properties, additionalProperties: false },
-    run: (input) => confirmAndSend(input, confirm, (args) => executeTool(composio, SEND_EMAIL_TOOL, version, args)),
+    run: confirm ? (input) => confirmAndSend(input, confirm, send) : (input) => send(checkEmail(input)),
   };
+}
+
+/** Phase 7: the write tools for the connected toolkits, each with its tier. */
+async function writeTools(composio: Composio, connected: Toolkit[]): Promise<{ tools: JsonTool[]; notes: string[] }> {
+  const wanted = connected.flatMap((t) => WRITE_TOOLS[t]);
+  if (wanted.length === 0) return { tools: [], notes: [] };
+  const schemas = await composio.tools.getRawComposioTools({ tools: wanted.map((w) => w.slug) });
+  const tools: JsonTool[] = [];
+  const notes: string[] = [];
+  for (const { slug, tier } of wanted) {
+    const schema = schemas.find((s) => s.slug === slug);
+    if (!schema) {
+      notes.push(`  skipped ${slug}: Composio didn't return it (renamed or retired?)`);
+      continue;
+    }
+    const version = schema.version;
+    if (!version || version === "latest") {
+      notes.push(`  skipped ${slug}: no pinned version`);
+      continue;
+    }
+    tools.push({
+      name: slug,
+      description: `${schema.description ?? schema.name} (Runs on the user's connected account.)`,
+      feature: "permissions",
+      tier,
+      inputSchema: { type: "object", ...(schema.inputParameters ?? {}) },
+      // A blocked tool never gets here (the gate refuses it), and the executor refuses it too.
+      run: (input) => executeTool(composio, slug, version, input),
+    });
+  }
+  return { tools, notes };
 }

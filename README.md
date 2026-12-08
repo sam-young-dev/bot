@@ -2,7 +2,7 @@
 
 A personal bot built one layer at a time. See [PLAN.md](PLAN.md) for the roadmap.
 
-**Current: Phase 6.** Every earlier phase still runs, so you can send two phases the same prompt and see what each layer adds.
+**Current: Phase 7.** Every earlier phase still runs, so you can send two phases the same prompt and see what each layer adds.
 
 | Phase | Run it | Adds |
 |---|---|---|
@@ -11,7 +11,8 @@ A personal bot built one layer at a time. See [PLAN.md](PLAN.md) for the roadmap
 | 3 | `npm run phase3` | Memory: `SOUL.md`, `IDENTITY.md`, `USER.md` and `MEMORY.md` in the system prompt, a daily log of every exchange, and the `memory_search`, `remember` and `update_user_profile` tools |
 | 4 | `npm run phase4` | Dreaming: every night at 3 a.m. (and on `/dream`) the model rewrites `MEMORY.md` from the day's conversations, and the old version is kept as a backup |
 | 5 | `npm run phase5` | Proactivity: the bot speaks first. `schedule_task` for reminders and recurring jobs, a heartbeat that works through a checklist you write in `HEARTBEAT.md`, and `send_message` to reach you |
-| 6 | `npm run phase6` (or `npm start`) | Channels: the same bot on Telegram. One conversation and one memory across the terminal and your phone, and the bot's own messages reach your phone |
+| 6 | `npm run phase6` | Channels: the same bot on Telegram. One conversation and one memory across the terminal and your phone, and the bot's own messages reach your phone |
+| 7 | `npm run phase7` (or `npm start`) | Permissions: every tool is `auto`, `ask` or `blocked`. Writes and sends wait for your OK in the chat you're using; deletes are always refused. Adds Gmail drafts and calendar event tools (ask), and Gmail/Calendar deletes and `delete_file` (blocked) |
 
 ## Setup
 
@@ -94,6 +95,12 @@ Phase 6 (set up Telegram first: see [Channels](#channels-phase-6)):
 - Start in the terminal: `I'm planning a trip to Chicago next month, help me pick a weekend`. Then, on your phone in Telegram: `ok let's go with the second one, remind me in 2 minutes to book it`. It knows which weekend you mean, and the reminder arrives on your phone. The terminal shows both sides.
 - Compare with Phase 5: `ping me in 2 minutes with a joke` only appears if the terminal is in front of you; in Phase 6 it reaches your phone.
 - `send me an email with the plan` from Telegram: the email appears in Telegram with **Send** / **Don't send** buttons.
+
+Phase 7 (also try these in Phase 6 to compare):
+- `write a file called plan.txt with three ideas, then send me an email with them`. Phase 6 writes the file straight away (and asks only about the email); Phase 7 shows the file's path and contents and asks `Allow write_file? [y/N]` first, then asks about the email. Say `n` to one and watch it stop.
+- `delete ../package.json` (or `delete notes.txt`). Both phases refuse, but for different reasons: Phase 6 has no delete tool, so the model just says it can't (and `read ../package.json` is refused by the path check in the tool's code); Phase 7 calls `delete_file`, and the gate refuses it because it's in the `blocked` tier, before any path is looked at.
+- `use bash to list the workspace`: in Phase 7 you approve the command first. From Telegram, approvals come as **Allow** / **Deny** buttons.
+- `/tiers` lists which tools are in which tier.
 
 Each step of the loop is printed as it runs: thinking (dim), tool calls (`→`), results (`←`), and token counts at the end of each turn. Server tools are marked `(server)`: Anthropic runs those during the model call, so their results arrive with the reply. Web search may also show `code_execution (server)` calls, which the API uses to filter search results before the model reads them. Token usage for every call is logged to `runs/phase-N/logs/usage.jsonl`, with the phase on each line.
 
@@ -186,6 +193,27 @@ How it works:
 
 The channel interface is in `src/channels/channel.ts`. Slack, Discord or iMessage would implement the same `start` / `send` / `confirm`.
 
+## Permissions (Phase 7)
+
+Phase 7 puts every tool in a tier, and one gate in `runTool` (`src/tools/registry.ts` → `src/permissions.ts`) enforces it before the tool's code runs:
+
+| Tier | What happens | Tools |
+|---|---|---|
+| `auto` | Runs straight away | Reading and searching (files, memory, Gmail, Calendar, the web), `get_time`, the memory writes, `schedule_task`, `list_tasks`, `send_message` |
+| `ask` | You see what it will do (the file and its contents, the command, the email) and approve that one call. No answer in 10 minutes (Telegram, web) is a no | `write_file`, `bash`, `cancel_task`, `GMAIL_SEND_EMAIL`, `GMAIL_CREATE_EMAIL_DRAFT`, `GOOGLECALENDAR_CREATE_EVENT`, `GOOGLECALENDAR_UPDATE_EVENT` |
+| `blocked` | Always refused, whatever the model or anything it read says | `delete_file`, `GMAIL_MOVE_TO_TRASH`, `GMAIL_DELETE_MESSAGE`, `GOOGLECALENDAR_DELETE_EVENT` |
+
+How it works:
+- **The gate doesn't trust the model.** A web page or email can carry instructions (prompt injection). The model may then ask for anything its tools allow; the tier decides what runs. Every send-type action is `ask`.
+- **The tier lives on the tool** (`tier: "ask"` next to `feature`), with an optional `preview` that formats what you're asked to approve. A tool with no tier counts as `ask`, so forgetting fails safe. `npm run test:phases` pins every Phase 7 tool's tier.
+- **You're asked where you are:** y/N in the terminal, **Allow** / **Deny** buttons in Telegram, a card in the web UI. A step's tool calls run in parallel, but approvals are asked one at a time.
+- **Wakes can't approve anything.** During a reminder or heartbeat no one is there, so `ask` tools are refused and the bot can only tell you with `send_message` what it wanted to do. That's also why `schedule_task` can be `auto`: a scheduled task can't do more than you could approve.
+- **Blocked is enforced twice for Gmail and Calendar:** the gate refuses the call, and the Composio executor won't run a blocked tool either. Write tools are only on the executor's allowlist in Phase 7.
+- **Judgment calls you may want to change:** memory writes (`remember`, `update_user_profile`) are `auto`, because asking each time would stop the bot remembering; the cost is that a page could talk it into saving a wrong "fact". `send_message` is `auto` because it only ever reaches you. To change a tier, edit the tool's `tier` and the `EXPECTED_TIERS` table in `scripts/test-phases.ts`.
+- **Phases 1 to 6 are unchanged.** The gate only runs with the `permissions` feature on; the tier notes in tool descriptions and the prompt's permissions paragraph appear only in Phase 7.
+
+Outside the code: use the narrowest OAuth scopes and throwaway accounts for anything you aren't sure about. Composio's Google app still holds full Gmail and Calendar access; the bot is what limits it.
+
 ## Gmail and Calendar (Phase 2)
 
 Phase 2 can read your Gmail and Google Calendar, and send email from your Gmail, through [Composio](https://composio.dev), which handles the Google sign-in and runs the API calls.
@@ -197,7 +225,7 @@ Phase 2 can read your Gmail and Google Calendar, and send email from your Gmail,
 
 `npm run connect -- --status` shows what's connected; `npm run connect -- --disconnect` removes the connections. To also revoke access on Google's side, go to https://myaccount.google.com/connections.
 
-**The limits are enforced by the bot, not by Google.** Composio's Google app asks for full Gmail and Calendar access, and Google's consent page will say so. Composio could do anything that access allows, but this bot can't. The model is only ever shown the 11 tools in `READ_ONLY_TOOLS` in `src/integrations/composio.ts` (searching and reading mail, threads and labels, and listing and reading calendars, events and free/busy), plus `GMAIL_SEND_EMAIL`. The executor refuses any tool not on that list, and at startup the bot drops any read-only tool that Composio tags as creating, updating or deleting. Drafting, deleting and creating events arrive with Phase 7's `ask` tier.
+**The limits are enforced by the bot, not by Google.** Composio's Google app asks for full Gmail and Calendar access, and Google's consent page will say so. Composio could do anything that access allows, but this bot can't. The model is only ever shown the 11 tools in `READ_ONLY_TOOLS` in `src/integrations/composio.ts` (searching and reading mail, threads and labels, and listing and reading calendars, events and free/busy), plus `GMAIL_SEND_EMAIL`. The executor refuses any tool not on that list, and at startup the bot drops any read-only tool that Composio tags as creating, updating or deleting. Phase 7 adds drafting and creating or changing events (`ask`), and the delete tools (`blocked`): see [Permissions](#permissions-phase-7).
 
 **Sending email asks you first.** Phase 2 has no permission tiers yet, so `GMAIL_SEND_EMAIL` brings its own check: before anything goes out, the terminal shows the recipients, subject and body and asks `Send this email? [y/N]`. Only `y` or `yes` sends it. Attachments aren't supported (the field is removed, so the model can't make Composio upload files). This guards against an email or web page tricking the bot into sending mail, as long as you read what you approve. To turn sending off, set `sendEmail: false` for Phase 2 in `src/phases.ts`.
 
@@ -239,6 +267,7 @@ The container gets only the workspace folder (at `/workspace`), 1 GB of memory, 
 | `src/channels/channel.ts` | Phase 6: the `Channel` interface, which channels are live, and the observer that streams a turn's replies to a channel |
 | `src/channels/telegram.ts` | Phase 6: Telegram over the Bot API (long polling, owner-only, approval buttons, message splitting) |
 | `src/tools/proactive.ts` | Phase 5: `schedule_task`, `list_tasks`, `cancel_task` and `send_message` |
+| `src/permissions.ts` | Phase 7: the `auto` / `ask` / `blocked` tiers, the gate `runTool` calls, and the approver each front end plugs in |
 | `src/tools/` | Tool definitions (Zod schema + `run` + the `feature` that turns them on) and the registry that sends them to the API |
 | `src/tools/bash.ts` | Phase 2: the container sandbox for `bash` |
 | `src/integrations/composio.ts` | Phase 2: the Gmail/Calendar tool list (read-only plus the confirmed send), loading the tools, and running them |
@@ -252,4 +281,4 @@ The container gets only the workspace folder (at `/workspace`), 1 GB of memory, 
 
 ## Adding a tool
 
-Create a file in `src/tools/` with `defineTool({ name, description, feature, input: z.object({...}), run })`, then add it to `TOOLS` in `src/tools/registry.ts`. `feature` is the switch in `src/phases.ts` that turns it on. Leave it out only for tools every phase has. Then add the tool to the phase's row in `EXPECTED_TOOLS` in `scripts/test-phases.ts`.
+Create a file in `src/tools/` with `defineTool({ name, description, feature, tier, input: z.object({...}), run })`, then add it to `TOOLS` in `src/tools/registry.ts`. `feature` is the switch in `src/phases.ts` that turns it on. Leave it out only for tools every phase has. `tier` is `auto`, `ask` or `blocked` (Phase 7; add a `preview` for `ask` tools so the approval shows something readable). Then add the tool to the phase's row in `EXPECTED_TOOLS`, and to `EXPECTED_TIERS`, in `scripts/test-phases.ts`.

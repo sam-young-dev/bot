@@ -28,6 +28,8 @@ interface SentMessage {
 interface Approval {
   id: string;
   summary: string;
+  /** Phase 7: a tool call rather than an email. Left out, it's an email. */
+  text?: { title: string; yes: string; no: string; approved: string; nothingDone: string };
   createdAt: string;
   expiresAt: string;
 }
@@ -382,7 +384,7 @@ function Approvals() {
 
   // Always mounted, even empty: screen readers only announce changes inside a live region that already exists.
   return (
-    <section ref={sectionRef} className="approvals" aria-live="polite" aria-label="Emails waiting for your OK">
+    <section ref={sectionRef} className="approvals" aria-live="polite" aria-label="Waiting for your OK">
       {cards.map((card) => {
         const a = card.approval;
         const titleId = `approval-${a.id}`;
@@ -390,10 +392,10 @@ function Approvals() {
           return (
             <div key={a.id} className="approval approval-note" role="group" aria-labelledby={titleId}>
               <p id={titleId} className="approval-outcome">
-                {card.status === "approved" && "Approved. The bot is sending the email."}
-                {card.status === "declined" && "Not sent."}
+                {card.status === "approved" && (a.text?.approved ?? "Approved. The bot is sending the email.")}
+                {card.status === "declined" && (a.text ? `Denied: ${a.text.nothingDone}.` : "Not sent.")}
                 {card.status === "expired" &&
-                  `Expired: no answer within ${timeoutMinutes(a)} minutes, so nothing was sent.`}
+                  `Expired: no answer within ${timeoutMinutes(a)} minutes, so ${a.text?.nothingDone ?? "nothing was sent"}.`}
               </p>
               <p className="approval-context">{a.summary.split("\n")[0]}</p>
               <button type="button" className="btn ghost" onClick={() => dismiss(a.id)}>
@@ -408,11 +410,11 @@ function Approvals() {
           <div key={a.id} className="approval" role="group" aria-labelledby={titleId} aria-busy={busy}>
             <div className="approval-head">
               <p id={titleId} className="approval-title">
-                The bot wants to send this email
+                {a.text?.title ?? "The bot wants to send this email"}
               </p>
               <span className="approval-expires">Expires {formatTime(a.expiresAt)}</span>
             </div>
-            <pre tabIndex={0} aria-label="Email preview">
+            <pre tabIndex={0} aria-label={a.text ? "What it will do" : "Email preview"}>
               {a.summary}
             </pre>
             <div className="approval-actions">
@@ -427,10 +429,10 @@ function Approvals() {
                 aria-disabled={busy}
                 onClick={() => decide(card, false)}
               >
-                Don’t send
+                {a.text?.no ?? "Don’t send"}
               </button>
               <button type="button" className="btn" aria-disabled={busy} onClick={() => decide(card, true)}>
-                Send
+                {a.text?.yes ?? "Send"}
               </button>
             </div>
           </div>

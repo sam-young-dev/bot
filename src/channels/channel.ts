@@ -11,6 +11,22 @@ import type { TurnObserver } from "../log.js";
 
 export type ChannelName = "cli" | "telegram";
 
+/** The words on an approval's buttons and its outcome. Defaults are for an email. */
+export interface ConfirmLabels {
+  /** The yes button: "Send". */
+  yes: string;
+  /** The no button: "Don't send". */
+  no: string;
+  /** What a yes does, for the outcome line: "sending". */
+  doing: string;
+  /** What a no means: "not sent". */
+  notDone: string;
+}
+
+export const EMAIL_LABELS: ConfirmLabels = { yes: "Send", no: "Don't send", doing: "sending", notDone: "not sent" };
+/** Phase 7: approving one tool call. */
+export const TOOL_LABELS: ConfirmLabels = { yes: "Allow", no: "Deny", doing: "running it", notDone: "not run" };
+
 /** A message from the user, as a channel received it. */
 export interface Incoming {
   text: string;
@@ -30,8 +46,11 @@ export interface Channel {
   start(onMessage: (message: Incoming) => void): void;
   /** Sends the user a message. */
   send(text: string): Promise<void>;
-  /** Shows the user something to approve (an email) and waits for yes or no. No answer is a no. */
-  confirm(summary: string): Promise<boolean>;
+  /**
+   * Shows the user something to approve (an email, or in Phase 7 a tool call)
+   * and waits for yes or no. No answer is a no.
+   */
+  confirm(summary: string, labels?: ConfirmLabels): Promise<boolean>;
   /** Shows that the bot is working (Telegram's "typing…"). Optional, best effort. */
   typing?(): void;
   stop(): void;

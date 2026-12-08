@@ -18,13 +18,22 @@ import { describeFeatures, LATEST_PHASE, ROOT, type Run } from "./phases.js";
 import { describeError, startRun } from "./startup.js";
 import { stopSandbox } from "./tools/bash.js";
 import { loadGoogleTools, TOOLKIT_LABELS } from "./integrations/composio.js";
-import { setExternalTools, toolNames } from "./tools/registry.js";
+import { setExternalTools, toolNames, toolsByTier } from "./tools/registry.js";
+import { setApprover } from "./permissions.js";
 import { appendDaily, initMemory, loadMemory, memorySummary } from "./memory/store.js";
 import { claudeDreamer, dream, type DreamResult, lineDiff, parseClock, readDreamState, scheduleDaily } from "./memory/dream.js";
 import { inWake, setSink, userMessage } from "./proactive/outbox.js";
 import { describeTasks, listTasks } from "./proactive/schedule.js";
 import { heartbeatChecks, initHeartbeatFile, proactivitySummary, runWake, startProactivity, type Wake } from "./proactive/wake.js";
-import { type Channel, ChannelObserver, type Incoming, setLiveChannels } from "./channels/channel.js";
+import {
+  type Channel,
+  ChannelObserver,
+  type ConfirmLabels,
+  EMAIL_LABELS,
+  type Incoming,
+  setLiveChannels,
+  TOOL_LABELS,
+} from "./channels/channel.js";
 import { TelegramChannel } from "./channels/telegram.js";
 
 const USAGE = `Usage: npm run phaseN [-- options]   (or: tsx src/main.ts [options])
@@ -43,6 +52,7 @@ const HELP = `Commands:
   /dream      tidy MEMORY.md now and show what changed (Phase 4+)
   /tasks      show scheduled tasks and the heartbeat (Phase 5+)
   /heartbeat  run a heartbeat now (Phase 5+)
+  /tiers      show each tool's permission tier (Phase 7+)
   /help       show this list
   /exit       quit (or press Ctrl+C)`;
 
@@ -50,11 +60,33 @@ const TELEGRAM_HELP = `I'm the same bot as in your terminal: same memory, same c
 /reset starts a new conversation (in the terminal too)
 /tasks shows scheduled tasks and the heartbeat
 /features shows what I can do
+/tiers shows which tools ask you first (Phase 7)
 /help shows this`;
 
 function featureSummary(run: Run): string {
   return `Layers: ${describeFeatures(run.features)}\nTools: ${toolNames(run.features).join(", ")}`;
 }
+
+/** Phase 7: which tools run straight away, which ask, which are refused. */
+function tierSummary(run: Run): string {
+  const t = toolsByTier(run.features);
+  const show = (names: string[]) => (names.length > 0 ? names.join(", ") : "(none)");
+  return `Permission tiers:\n  auto:    ${show(t.auto)}\n  ask:     ${show(t.ask)}\n  blocked: ${show(t.blocked)}`;
+}
+
+interface Asking {
+  /** The terminal's divider: "email to send". */
+  heading: string;
+  /** Shown above the summary in a channel ("Allow bash?"). The email is shown on its own. */
+  title?: string;
+  /** The terminal's question: "Send this email? [y/N] ". */
+  question: string;
+  labels: ConfirmLabels;
+}
+
+const EMAIL_ASK: Asking = { heading: "email to send", question: "Send this email? [y/N] ", labels: EMAIL_LABELS };
+
+const capitalize = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
 async function main() {
   let run: Run;
@@ -93,44 +125,74 @@ async function main() {
   /** Phase 6: the channel the running chat turn came from; undefined is the terminal. */
   let turnChannel: Channel | undefined;
 
-  /** Shows an email the bot wants to send and waits for y/N. Anything but "y"/"yes" is a no. */
-  const confirmSend = async (summary: string): Promise<boolean> => {
-    printer.endLine();
-    if (inWake()) {
-      printer.info("(The bot tried to send an email on its own during a wake. Not sent: emails need you there to approve them.)");
-      return false;
-    }
+  /**
+   * Shows the user something to approve and waits for yes or no: in the
+   * channel the request came from (Phase 6), else in the terminal, where
+   * anything but "y"/"yes" is a no.
+   */
+  const askUser = async (summary: string, how: Asking): Promise<boolean> => {
+    const outcome = (yes: boolean) => printer.info(`${capitalize(yes ? how.labels.doing : how.labels.notDone)}.`);
     // Phase 6: ask where the request came from, since that's where you are.
     if (turnChannel) {
       const label = turnChannel.label;
-      console.log(`\n──── email to send (approve it in ${label}) ────\n${summary}\n───────────────────────`);
+      console.log(`\n──── ${how.heading} (approve it in ${label}) ────\n${summary}\n───────────────────────`);
       try {
-        const yes = await turnChannel.confirm(summary);
-        printer.info(yes ? "Sending." : "Not sent.");
+        const yes = await turnChannel.confirm(how.title ? `${how.title}\n\n${summary}` : summary, how.labels);
+        outcome(yes);
         return yes;
       } catch (err) {
-        printer.error(`Couldn't ask in ${label}, so it's not sent: ${describeError(err)}`);
+        printer.error(`Couldn't ask in ${label}, so it's ${how.labels.notDone}: ${describeError(err)}`);
         return false;
       }
     }
-    console.log(`\n──── email to send ────\n${summary}\n───────────────────────`);
+    console.log(`\n──── ${how.heading} ────\n${summary}\n───────────────────────`);
     if (closed) return false;
     try {
-      const answer = (await rl.question("Send this email? [y/N] ")).trim().toLowerCase();
+      const answer = (await rl.question(how.question)).trim().toLowerCase();
       const yes = answer === "y" || answer === "yes";
-      printer.info(yes ? "Sending." : "Not sent.");
+      outcome(yes);
       return yes;
     } catch {
       return false;
     }
   };
 
+  /** Phases 2 to 6: shows an email the bot wants to send and waits for y/N. */
+  const confirmSend = async (summary: string): Promise<boolean> => {
+    printer.endLine();
+    if (inWake()) {
+      printer.info("(The bot tried to send an email on its own during a wake. Not sent: emails need you there to approve them.)");
+      return false;
+    }
+    return askUser(summary, EMAIL_ASK);
+  };
+
+  // Phase 7: every `ask` tool call comes here (src/permissions.ts). The gate
+  // has already refused it if a wake is running; check again anyway.
+  if (run.features.permissions) {
+    setApprover(async ({ tool, summary }) => {
+      printer.endLine();
+      if (inWake()) return false;
+      const email = tool === "GMAIL_SEND_EMAIL";
+      return askUser(
+        summary,
+        email
+          ? EMAIL_ASK
+          : { heading: `${tool} wants your OK`, title: `Allow ${tool}?`, question: `Allow ${tool}? [y/N] `, labels: TOOL_LABELS },
+      );
+    });
+  }
+
   // Phase 2 APIs: load the Gmail/Calendar tools you've connected (read-only,
   // plus sending email with your approval). Done once here so the tool list
   // stays the same for the whole run.
   let apiNotes: string[] = [];
   if (run.features.apis) {
-    const google = await loadGoogleTools({ sendEmail: run.features.sendEmail, confirm: confirmSend });
+    const google = await loadGoogleTools({
+      sendEmail: run.features.sendEmail,
+      confirm: confirmSend,
+      permissions: run.features.permissions,
+    });
     setExternalTools(google.tools, google.connected.map((t) => TOOLKIT_LABELS[t]));
     apiNotes = google.notes;
   }
@@ -342,8 +404,10 @@ async function main() {
         reply = proactivity ? `${proactivitySummary(heartbeatMs)}\n${describeTasks(listTasks())}` : "Proactivity is off in this phase.";
       } else if (cmd === "/features") {
         reply = `Phase ${run.phase}\n${featureSummary(run)}`;
+      } else if (cmd === "/tiers") {
+        reply = run.features.permissions ? tierSummary(run) : "Permission tiers are off in this phase.";
       } else {
-        reply = `${cmd} only works in the terminal. Here: /reset, /tasks, /features, /help.`;
+        reply = `${cmd} only works in the terminal. Here: /reset, /tasks, /features, /tiers, /help.`;
       }
       await tg.send(reply).catch((err) => printer.error(`Couldn't send to Telegram: ${describeError(err)}`));
     });
@@ -351,6 +415,7 @@ async function main() {
   console.log(`Bot (phase ${run.phase}) · ${MODEL} · effort ${EFFORT}`);
   console.log(featureSummary(run));
   for (const note of apiNotes) console.log(note);
+  if (run.features.permissions) console.log(tierSummary(run));
   if (run.features.memory) console.log(`Memory: ${path.relative(ROOT, run.paths.memory)} · ${memorySummary(run)}`);
   if (dreaming) console.log(`Dreaming: ${dreamSummary(run, nightly?.next())}`);
   if (proactivity) console.log(`Proactivity: ${proactivitySummary(heartbeatMs)}`);
@@ -424,6 +489,10 @@ ${dreaming ? `Dreaming: ${dreamSummary(run, nightly?.next())}\n` : ""}The files 
         await doWake({ kind: "heartbeat", checks }, true);
         console.log();
       }
+      continue;
+    }
+    if (input === "/tiers") {
+      console.log(run.features.permissions ? tierSummary(run) : "Permission tiers are off in this phase (they start in Phase 7).");
       continue;
     }
     if (input === "/history") {

@@ -10,8 +10,10 @@ import path from "node:path";
 import { parseOptions } from "../src/args.js";
 import { buildSystem, buildSystemPrompt } from "../src/context.js";
 import { createRun, describeFeatures, featuresFor, LATEST_PHASE, RUNS_DIR, setRun } from "../src/phases.js";
-import { confirmAndSend, executeTool, READ_ONLY_TOOLS, SEND_EMAIL_FIELDS } from "../src/integrations/composio.js";
-import { runTool, setExternalTools, toolNames } from "../src/tools/registry.js";
+import { allowedTools, checkEmail, confirmAndSend, describeEmail, executeTool, READ_ONLY_TOOLS, SEND_EMAIL_FIELDS, WRITE_TOOLS } from "../src/integrations/composio.js";
+import { apiTools, enabledTools, runTool, setExternalTools, toolNames, toolsByTier } from "../src/tools/registry.js";
+import { type ApprovalRequest, resetApprover, setApprover, tierOf } from "../src/permissions.js";
+import { beginWake, endWake } from "../src/proactive/outbox.js";
 import { parseInterval } from "../src/startup.js";
 
 /** What each phase should offer the model. Add a row when you add a phase. */
@@ -42,6 +44,21 @@ const EXPECTED_TOOLS: Record<number, string[]> = {
     "schedule_task", "list_tasks", "cancel_task", "send_message",
     "web_search", "web_fetch",
   ],
+  // Permissions add delete_file, which is blocked (and the Gmail/Calendar write tools, once connected).
+  7: [
+    "get_time", "list_files", "read_file", "write_file", "bash",
+    "memory_search", "remember", "update_user_profile",
+    "schedule_task", "list_tasks", "cancel_task", "send_message",
+    "delete_file",
+    "web_search", "web_fetch",
+  ],
+};
+
+/** Phase 7's tier for each of its tools. Changing a tier should be a decision, so it's pinned here. */
+const EXPECTED_TIERS = {
+  auto: ["get_time", "list_files", "read_file", "memory_search", "remember", "update_user_profile", "schedule_task", "list_tasks", "send_message", "web_search", "web_fetch"],
+  ask: ["write_file", "bash", "cancel_task"],
+  blocked: ["delete_file"],
 };
 
 /** Phase 1's prompt exactly as it was when Phase 1 was tagged. It must not change. */
@@ -165,6 +182,34 @@ async function main() {
   // A phase without Telegram never mentions it, even if told it's live.
   for (const p of [p1, p2, p3, p4, p5]) assert.equal(buildSystemPrompt(p, [], ["cli", "telegram"]), buildSystemPrompt(p));
 
+  // Phase 7 adds permission tiers, and nothing else.
+  const p7 = featuresFor(7);
+  assert.deepEqual({ ...p7, permissions: false }, p6);
+  const p7prompt = buildSystemPrompt(p7);
+  assert.match(p7prompt, /permission tiers, enforced by the bot's code/);
+  assert.match(p7prompt, /Ask tools \(write_file, bash, cancel_task\)/);
+  assert.match(p7prompt, /Blocked tools \(delete_file/);
+  assert.match(p7prompt, /During a wake no one is there to approve/);
+  // Only the permissions paragraph is new.
+  assert.equal(p7prompt.replace(/\n\nYour tools have permission tiers[^\n]*/, ""), p5prompt);
+  for (const p of [p1, p2, p3, p4, p5, p6]) assert.doesNotMatch(buildSystemPrompt(p, ["Gmail"]), /permission tier/i);
+  // Connected: reading is auto, writes need approval, deleting is blocked.
+  const p7google = buildSystemPrompt(p7, ["Gmail", "Google Calendar"]);
+  assert.match(p7google, /with their approval draft emails and create and change calendar events \(deleting mail or events is blocked\)/);
+  assert.match(p7google, /Ask tools \(write_file, bash, cancel_task, sending email, changing the user's accounts\)/);
+  // Tool descriptions carry the tier in Phase 7 only.
+  const describe = (f: typeof p7, name: string) => {
+    const t = apiTools(f).find((t) => "name" in t && t.name === name);
+    return t && "description" in t ? String(t.description) : "";
+  };
+  assert.match(describe(p7, "write_file"), /Permission tier: ask/);
+  assert.match(describe(p7, "delete_file"), /Permission tier: blocked/);
+  assert.doesNotMatch(describe(p7, "read_file"), /Permission tier/);
+  assert.doesNotMatch(describe(p6, "write_file"), /Permission tier/);
+  assert.deepEqual(toolsByTier(p7), EXPECTED_TIERS);
+  // Every tool says its tier explicitly, rather than falling back to the default.
+  for (const tool of enabledTools(p7)) assert.ok(tool.tier, `${tool.name} has no tier`);
+
   // The Composio allowlist only names read-only tools.
   const WRITE_WORDS = /SEND|CREATE|DRAFT_|DELETE|UPDATE|PATCH|MODIFY|INSERT|CLEAR|MOVE|TRASH|ADD_|REMOVE|WATCH|STOP|IMPORT|BATCH|REPLY|FORWARD|QUICK_ADD/;
   for (const slug of Object.values(READ_ONLY_TOOLS).flat()) {
@@ -205,6 +250,20 @@ async function main() {
     setExternalTools([]);
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+
+  // Phase 7 write tools: the executor allows the ask tier, never the blocked one.
+  for (const { slug, tier } of Object.values(WRITE_TOOLS).flat()) {
+    assert.equal(allowedTools(p7).includes(slug), tier === "ask", `${slug} (${tier}) on the allowlist?`);
+    assert.ok(!allowedTools(p6).includes(slug), `${slug} must not run before phase 7`);
+    if (/DELETE|TRASH/.test(slug)) assert.equal(tier, "blocked", `${slug} deletes, so it must be blocked`);
+  }
+  await permissionChecks();
+  // The executor checks the phase too: even Phase 7 can't run a blocked tool, and Phase 6 can't draft.
+  const execTmp = fs.mkdtempSync(path.join(os.tmpdir(), "bot-test-exec-"));
+  setRun(createRun(7, { stateDir: execTmp }));
+  await assert.rejects(executeTool({} as never, "GMAIL_MOVE_TO_TRASH", "v", {}), /not on the bot's allowlist/);
+  setRun(createRun(6, { stateDir: execTmp }));
+  fs.rmSync(execTmp, { recursive: true, force: true });
 
   // The real executor refuses anything off the allowlist before calling Composio.
   await assert.rejects(executeTool({} as never, "GMAIL_DELETE_MESSAGE", "v", {}), /not on the bot's allowlist/);
@@ -277,6 +336,147 @@ async function main() {
   assert.throws(() => featuresFor(LATEST_PHASE + 1));
 
   console.log("All phase checks passed.");
+}
+
+/** Phase 7: the gate, with a fake user answering. No API calls, no containers. */
+async function permissionChecks() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bot-test-perms-"));
+  const asked: ApprovalRequest[] = [];
+  let answer = false;
+  setApprover(async (req) => {
+    asked.push(req);
+    return answer;
+  });
+  try {
+    // Phase 6: no gate. write_file just writes, and no one is asked.
+    const run6 = setRun(createRun(6, { stateDir: path.join(tmp, "p6") }));
+    let r = await runTool("write_file", { path: "a.txt", contents: "six" });
+    assert.equal(r.isError, false, r.content);
+    assert.equal(asked.length, 0, "phase 6 never asks");
+    assert.equal(fs.readFileSync(path.join(run6.paths.workspace, "a.txt"), "utf8"), "six");
+    r = await runTool("delete_file", { path: "a.txt" });
+    assert.match(r.content, /Unknown tool: delete_file/, "phase 6 has no delete_file");
+
+    const run = setRun(createRun(7, { stateDir: path.join(tmp, "p7") }));
+    const file = path.join(run.paths.workspace, "notes.txt");
+
+    // auto: runs without asking.
+    r = await runTool("get_time", {});
+    assert.equal(r.isError, false);
+    assert.equal(asked.length, 0);
+
+    // ask, declined: the user sees the path and contents, and nothing is written.
+    r = await runTool("write_file", { path: "notes.txt", contents: "hello from phase 7" });
+    assert.equal(asked.length, 1);
+    assert.equal(asked[0].tool, "write_file");
+    assert.match(asked[0].summary, /workspace\/notes\.txt/);
+    assert.match(asked[0].summary, /hello from phase 7/);
+    assert.match(r.content, /declined\. write_file was NOT run/);
+    assert.equal(r.isError, false);
+    assert.ok(!fs.existsSync(file), "a declined write must not happen");
+
+    // ask, approved: it runs.
+    answer = true;
+    r = await runTool("write_file", { path: "notes.txt", contents: "hello" });
+    assert.equal(r.isError, false, r.content);
+    assert.equal(fs.readFileSync(file, "utf8"), "hello");
+
+    // Bad input is rejected by the schema before anyone is asked.
+    asked.length = 0;
+    r = await runTool("write_file", { path: "x.txt" });
+    assert.match(r.content, /Invalid input/);
+    assert.equal(asked.length, 0);
+
+    // blocked: refused before its code runs, even when the user would say yes, and never asked.
+    r = await runTool("delete_file", { path: "notes.txt" });
+    assert.equal(r.isError, true);
+    assert.match(r.content, /blocked tier/);
+    assert.equal(asked.length, 0, "blocked tools never ask");
+    assert.ok(fs.existsSync(file), "a blocked delete must not happen");
+    // Outside the workspace: still the tier that refuses, not the path check.
+    r = await runTool("delete_file", { path: "../../package.json" });
+    assert.match(r.content, /blocked tier/);
+
+    // bash asks first (with the command shown); declined, no container is started.
+    answer = false;
+    r = await runTool("bash", { command: "rm -rf /workspace/*" });
+    assert.match(asked.at(-1)!.summary, /\$ rm -rf \/workspace\/\*/);
+    assert.match(r.content, /NOT run/);
+
+    // During a wake no one can approve: ask tools are refused without asking.
+    asked.length = 0;
+    answer = true;
+    beginWake("test");
+    try {
+      r = await runTool("write_file", { path: "wake.txt", contents: "x" });
+    } finally {
+      endWake();
+    }
+    assert.equal(r.isError, true);
+    assert.match(r.content, /no one is there to approve it during a wake/);
+    assert.equal(asked.length, 0);
+    assert.ok(!fs.existsSync(path.join(run.paths.workspace, "wake.txt")));
+
+    // Parallel calls (the loop runs a step's tools together) are asked one at a time.
+    let open = 0;
+    let most = 0;
+    setApprover(async () => {
+      open++;
+      most = Math.max(most, open);
+      await new Promise((res) => setTimeout(res, 10));
+      open--;
+      return true;
+    });
+    const results = await Promise.all(["p1.txt", "p2.txt", "p3.txt"].map((p) => runTool("write_file", { path: p, contents: p })));
+    assert.ok(results.every((x) => !x.isError));
+    assert.equal(most, 1, "one approval at a time");
+
+    // An approver that fails counts as a no.
+    setApprover(async () => {
+      throw new Error("channel down");
+    });
+    r = await runTool("write_file", { path: "fail.txt", contents: "x" });
+    assert.match(r.content, /NOT run/);
+    assert.ok(!fs.existsSync(path.join(run.paths.workspace, "fail.txt")));
+
+    // An outside tool: the email preview is what the user sees, and bad input never reaches them.
+    let sentEmails = 0;
+    setExternalTools([
+      {
+        name: "GMAIL_SEND_EMAIL",
+        description: "fake",
+        feature: "sendEmail",
+        tier: "ask",
+        preview: (input) => describeEmail(checkEmail(input)),
+        inputSchema: { type: "object", properties: {} },
+        run: async () => `sent ${++sentEmails}`,
+      },
+      { name: "GMAIL_MOVE_TO_TRASH", description: "fake", feature: "permissions", tier: "blocked", inputSchema: { type: "object" }, run: async () => "trashed" },
+      // A tool someone forgot to give a tier counts as ask.
+      { name: "NO_TIER", description: "fake", feature: "apis", inputSchema: { type: "object" }, run: async () => "ran" },
+    ]);
+    asked.length = 0;
+    setApprover(async (req) => (asked.push(req), true));
+    r = await runTool("GMAIL_SEND_EMAIL", { subject: "no one" });
+    assert.match(r.content, /at least one recipient/);
+    assert.equal(asked.length, 0);
+    r = await runTool("GMAIL_SEND_EMAIL", { recipient_email: "a@example.com", subject: "Hi", body: "Yo" });
+    assert.equal(r.content, "sent 1");
+    assert.match(asked[0].summary, /To: +a@example\.com[\s\S]*Subject: Hi/);
+    r = await runTool("GMAIL_MOVE_TO_TRASH", {});
+    assert.match(r.content, /blocked tier/);
+    assert.equal(tierOf({ name: "NO_TIER" }), "ask");
+    r = await runTool("NO_TIER", { a: 1 });
+    assert.match(asked.at(-1)!.summary, /NO_TIER\n\{\n  "a": 1\n\}/);
+    // Write tools belong to Phase 7: in Phase 6 they aren't offered even if loaded.
+    assert.ok(!toolNames(featuresFor(6)).includes("GMAIL_MOVE_TO_TRASH"));
+    assert.ok(toolNames(featuresFor(7)).includes("GMAIL_MOVE_TO_TRASH"));
+  } finally {
+    setExternalTools([]);
+    resetApprover();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+  console.log("permission checks passed.");
 }
 
 function range(n: number): number[] {

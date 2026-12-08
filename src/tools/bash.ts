@@ -131,6 +131,11 @@ async function runInSandbox(command: string, timeoutS: number): Promise<ExecResu
 export const bash = defineTool({
   name: "bash",
   feature: "bash",
+  // Phase 7: a command can change anything in the workspace, and reach the network.
+  tier: "ask",
+  preview: ({ command, timeout_seconds }) =>
+    `Run in the sandbox container (/workspace)${timeout_seconds ? `, up to ${timeout_seconds}s` : ""}:
+$ ${command}`,
   description:
     "Run a bash command in a Linux sandbox container (Debian with Python 3). " +
     "The working directory is /workspace, which is the same folder as the file tools' workspace. " +

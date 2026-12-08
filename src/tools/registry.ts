@@ -1,13 +1,14 @@
 import type Anthropic from "@anthropic-ai/sdk";
 import { z } from "zod";
 import { WEB_MAX_USES } from "../config.js";
+import { checkPermission, type Tier, tierNote, tierOf } from "../permissions.js";
 import { type Features, getRun } from "../phases.js";
 import { bash } from "./bash.js";
 import { memorySearch, remember, updateUserProfile } from "./memory.js";
 import { cancelTask, listTasks, scheduleTask, sendMessageTool } from "./proactive.js";
 import { getTime } from "./time.js";
 import type { BotTool, JsonTool } from "./types.js";
-import { listFiles, readFile, writeFile } from "./workspace.js";
+import { deleteFile, listFiles, readFile, writeFile } from "./workspace.js";
 
 /**
  * Every tool the bot has, in every phase. Add new tools here and give them a
@@ -18,6 +19,7 @@ export const TOOLS: BotTool<any>[] = [
   getTime, listFiles, readFile, writeFile, bash,
   memorySearch, remember, updateUserProfile,
   scheduleTask, listTasks, cancelTask, sendMessageTool,
+  deleteFile,
 ];
 
 /**
@@ -61,14 +63,16 @@ function serverTools(features: Features): Anthropic.Beta.BetaToolUnion[] {
 /** The tool definitions sent to the API: ours (from the Zod schemas), then outside ones, then the server tools. */
 export function apiTools(features: Features = getRun().features): Anthropic.Beta.BetaToolUnion[] {
   const ours = enabledTools(features).map((tool): Anthropic.Beta.BetaTool => {
+    // Phase 7: each description says its tier, so the model knows what will be asked or refused.
+    const description = features.permissions ? tool.description + tierNote(tierOf(tool)) : tool.description;
     if ("inputSchema" in tool) {
       // Small inputs, and the API checks them against the schema: no eager streaming.
-      return { name: tool.name, description: tool.description, input_schema: tool.inputSchema };
+      return { name: tool.name, description, input_schema: tool.inputSchema };
     }
     const { $schema: _ignored, ...schema } = z.toJSONSchema(tool.input) as Record<string, unknown>;
     return {
       name: tool.name,
-      description: tool.description,
+      description,
       input_schema: schema as Anthropic.Beta.BetaTool.InputSchema,
       // Stream large inputs (like file contents) as they're generated. The
       // API then skips validating them, so runTool validates instead.
@@ -83,25 +87,45 @@ export function toolNames(features: Features = getRun().features): string[] {
   return apiTools(features).map((t) => ("name" in t ? t.name : t.type));
 }
 
+/** Phase 7: the tools offered in this phase, grouped by tier (server-side web tools are read-only: auto). */
+export function toolsByTier(features: Features = getRun().features): Record<Tier, string[]> {
+  const byTier: Record<Tier, string[]> = { auto: [], ask: [], blocked: [] };
+  for (const tool of enabledTools(features)) byTier[tierOf(tool)].push(tool.name);
+  for (const t of serverTools(features)) byTier.auto.push("name" in t ? t.name : t.type);
+  return byTier;
+}
+
 export interface ToolOutcome {
   content: string;
   isError: boolean;
 }
 
-/** Validates the model's input against the tool's schema, then runs it. Never throws. */
+/**
+ * Validates the model's input against the tool's schema, checks its
+ * permission tier (Phase 7), then runs it. Never throws.
+ */
 export async function runTool(name: string, input: unknown, features: Features = getRun().features): Promise<ToolOutcome> {
   // Only tools that are on in this phase can run, even if the model names another.
   const tool = enabledTools(features).find((t) => t.name === name);
   if (!tool) return { content: `Unknown tool: ${name}`, isError: true };
 
   try {
-    if ("inputSchema" in tool) return { content: await tool.run(input), isError: false };
-
-    const parsed = tool.input.safeParse(input);
-    if (!parsed.success) {
-      return { content: `Invalid input for ${name}: ${z.prettifyError(parsed.error)}`, isError: true };
+    let args = input;
+    if (!("inputSchema" in tool)) {
+      const parsed = tool.input.safeParse(input);
+      if (!parsed.success) {
+        return { content: `Invalid input for ${name}: ${z.prettifyError(parsed.error)}`, isError: true };
+      }
+      args = parsed.data;
     }
-    return { content: await tool.run(parsed.data), isError: false };
+
+    // Phase 7: the gate. Blocked tools never run; ask tools wait for the user's yes.
+    if (features.permissions) {
+      const verdict = await checkPermission(tool, args);
+      if (!verdict.allowed) return { content: verdict.content, isError: verdict.isError };
+    }
+
+    return { content: await tool.run(args as never), isError: false };
   } catch (err) {
     return { content: err instanceof Error ? err.message : String(err), isError: true };
   }
