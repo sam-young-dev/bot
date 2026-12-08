@@ -1,7 +1,7 @@
 # Personal Bot — Build Plan
 
 Goal: a bot you can play with that has every layer from the article:
-**loop → tools → memory → dreaming → proactivity → channels → permissions.**
+**loop → tools → memory → dreaming → proactivity → channels → permissions**, then a Phase 8 that keeps it running on its own (**always-on**).
 Each phase gives you something you can run and test before you start the next one.
 
 **Every phase stays runnable.** Finishing Phase 7 doesn't replace Phase 1: `npm run phase1` still starts the Phase 1 bot, `npm run phase4` the Phase 4 bot, and so on. That way you can give two phases the same prompt and see what each layer adds.
@@ -133,6 +133,38 @@ Each phase lists what it adds and a **Compare** note: a prompt to send to this p
 - **Test:** ask it to delete a file outside the workspace and confirm it refuses.
 - **Compare:** ask Phases 6 and 7 to write a file and send you a message. Phase 6 just does it; Phase 7 stops and asks first. For the delete test, note *where* each refusal comes from: the tool code's path check in earlier phases, the `blocked` tier in Phase 7.
 
+### Phase 8: Always-on
+Phases 1–7 live inside a terminal: close it and the bot stops, and a long-running process breaks down by itself. The chat history grows with every turn until it overflows the context window, `MEMORY.md` is only reloaded on `/reset`, so dreams never reach the prompt, and a restart forgets the conversation. Phase 8 makes the bot a process that runs for weeks without you. It adds no new tools.
+
+0. **Feature switch:** `alwaysOn` in `phases.ts`. Phases 1–7 keep the in-memory history and the terminal-first startup, exactly as they are.
+1. **One host process: `npm run serve`** (`src/serve.ts`). It owns the agent, the scheduler, Telegram and the web UI, and has no readline loop. `npm run phase8` is the same process with the terminal attached when there's one (a TTY). Without one, it runs headless.
+   - The web UI and Telegram run together, which the current `npm run web` can't do. In this phase the web page joins the one shared conversation instead of keeping its own per-thread history (`src/web/agent.ts`).
+   - Approvals go to the channel the message came from, as in Phase 7. Wakes still can't run `ask` tools.
+2. **Save the conversation:** write it to `runs/<state>/conversation.json` after every turn (write a temp file, then rename it, so a crash can't leave half a file). Load it at startup. Save the messages exactly as the API returned them, thinking blocks included, since the API checks earlier turns.
+3. **Roll the conversation over** instead of letting it grow forever:
+   - **Nightly:** after the dream, reload the memory files and start a new conversation. The old one goes to `conversations/YYYY-MM-DD.json`. The daily notes and `memory_search` already hold what was said.
+   - **By size:** when a turn's input passes `ROLLOVER_TOKENS` (say 150k, in `config.ts`), roll over after that turn.
+   - **Handoff:** before rolling over, ask the model (low effort) for a few lines of "where we left off" (open questions, things it promised to do). Those lines open the new conversation, so the bot doesn't seem to forget mid-thread.
+   - Alternative to try later: the API's server-side compaction instead of a hand-written rollover. Compare the cost and how well each keeps the thread.
+4. **One process per state folder:** a lock file (`runs/<state>/bot.lock` holding the pid). A second `serve`, `phaseN` or `web` on the same folder refuses to start. A lock whose pid is no longer running is stale and gets taken over.
+5. **Daily spending cap:** `DAILY_BUDGET_USD` in `.env`, checked against today's lines in `usage.jsonl`. Once it's passed, heartbeats and scheduled wakes stop until midnight and the bot tells you once on Telegram. Chat still works, so you're never locked out.
+6. **Run it like a service:**
+   - Logs go to `runs/<state>/logs/bot.log` (rotated) as well as stdout.
+   - `GET /health` on the web port reports uptime, the last turn, the next dream and the next task.
+   - On SIGTERM, finish the running turn, save the conversation, stop the sandbox container, then exit.
+   - A `Dockerfile` and a `compose.yaml`. On Linux the bash sandbox uses the host's Docker or Podman, so it doesn't need Docker inside Docker.
+7. **Where it runs** (decision 1 below):
+   - Try it first on the laptop under pm2. It stops when the laptop sleeps.
+   - Then move it to a small Linux VM. Telegram uses long polling, so you don't have to open any ports.
+   - The web UI stays on 127.0.0.1. To reach it from elsewhere, use Tailscale or an SSH tunnel. Never open it to the internet: it can run commands and send email, and it has no login.
+   - Run your real bot on `--state live`, not `runs/phase-8/`, so `--fresh` and phase testing can't wipe it. Back up `runs/live/memory/` nightly.
+- **Test:**
+  - Start `npm run serve`, close the terminal, and chat on Telegram.
+  - Kill the process mid-conversation, restart it, and ask "what were we just talking about?"
+  - Set `ROLLOVER_TOKENS` low, chat until it rolls over, and check that the handoff keeps the thread.
+  - Start a second copy on the same state folder and confirm it refuses.
+- **Compare:** restart Phase 7 mid-conversation and it has lost the thread, while Phase 8 picks it up. Then chat with each for an hour and compare the input tokens per turn in `usage.jsonl`: Phase 7's climb with every turn, and Phase 8's drop back at each rollover.
+
 ## Safety when running earlier phases
 
 Phases 1–6 have no permission tiers, so they're safe only because of what they're given:
@@ -151,7 +183,7 @@ Phases 1–6 have no permission tiers, so they're safe only because of what they
 - Set a spend limit in the Claude Console before turning on the heartbeat.
 
 ## Decisions to make before or while building
-1. Where does it run long term: your laptop, or a $5 VM?
+1. Where does it run long term: your laptop, or a $5 VM? (Phase 8 makes either work; a VM keeps running when the laptop sleeps.)
 2. Which first real channel: Telegram, Slack, or iMessage?
 3. Which accounts can it touch at first? Suggestion: read-only Calendar and Gmail.
 4. What's its personality? Write `SOUL.md` (in `memory-templates/`) yourself; that's the fun part.
